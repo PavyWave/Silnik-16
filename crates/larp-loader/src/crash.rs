@@ -40,6 +40,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            larp_core::logging::flush();
             print(info);
             append_to_log(&format!(
                 "larp: panic on thread {:?}: {info}\n{}",
@@ -55,6 +56,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 pub fn log_crash(text: &str) {
     let text = format!("{text}
 {}", title_output());
+    larp_core::logging::flush();
     let _ = std::io::stderr().write_all(text.as_bytes());
     append_to_log(&text);
 }
@@ -581,6 +583,8 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // Printed line by line (a fault while unwinding must not lose the
     // lines before it), and kept for the file.
     let mut text = String::new();
+    // the log lines queued before the crash come first
+    larp_core::logging::flush();
     let mut stderr = std::io::stderr();
     let mut line = |l: String| report_line(&mut stderr, &mut text, &l);
     line(format!(
@@ -708,8 +712,14 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
 
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
-    module_of(address).unwrap_or_else(|| format!("{address:#x}"))
+    module_of(address)
+        .or_else(|| LOCATE_EXTRA.get().and_then(|f| f(address)).map(|what| format!("{address:#x} ({what})")))
+        .unwrap_or_else(|| format!("{address:#x}"))
 }
+
+/// Names an address outside every module (code a translator generated, say) in crash reports.
+/// It must not block: it runs on a crashing thread that may hold any lock.
+pub static LOCATE_EXTRA: std::sync::OnceLock<fn(usize) -> Option<String>> = std::sync::OnceLock::new();
 
 fn module_of(address: usize) -> Option<String> {
     let mut module: HMODULE = std::ptr::null_mut();

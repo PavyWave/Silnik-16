@@ -1,0 +1,36 @@
+[package]
+name = "larp-westmere"
+description = "The Westmere CPU engine (XCL's, ported): AVX, FMA, F16C and BMI instructions of the title done on an SSE4.2 processor."
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+tracing = { workspace = true }
+iced-x86 = { workspace = true }
+
+[dependencies.windows]
+version = "0.62"
+features = ["Win32_Foundation", "Win32_System_Threading"]
+
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+]

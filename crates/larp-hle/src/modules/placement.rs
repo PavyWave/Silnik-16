@@ -231,6 +231,54 @@ fn better() -> Option<(u64, u64)> {
     Some((preferred, fast))
 }
 
+/// `LARP_NODE=<n>`: the whole process bound to the processors of NUMA node `n` (a host with
+/// more than one socket), before any thread of the title or the layer exists: its threads and,
+/// with first-touch allocation, its memory stay on that socket. `cores` (the default when unset):
+/// one processor of each physical core, on a host with SMT. `off`: nothing changes. Returns
+/// the mask bound, logged by the caller.
+pub fn bind_node_from_env() -> Option<(u32, u64)> {
+    use windows_sys::Win32::System::Threading::GetNumaNodeProcessorMask;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessAffinityMask};
+    // Default `cores` (S161-S167: +1.6 fps mean over SMT siblings shared);
+    // `off`: the process keeps the processors it was given.
+    let asked = std::env::var("LARP_NODE").unwrap_or_else(|_| "cores".into());
+    if asked.trim() == "off" {
+        return None;
+    }
+    if asked.trim() == "cores" {
+        // One processor of each physical core (the lowest of its SMT
+        // siblings), from the host's own description: no two of the
+        // process's threads share a core's execution units.
+        let cores = classed_cores().ok()?;
+        // A host with no SMT: nothing to leave out.
+        if cores.iter().all(|&(_, m)| m.count_ones() <= 1) {
+            return None;
+        }
+        let mask = one_per_core(&cores);
+        // SAFETY: the current process's pseudo handle.
+        if mask == 0 || unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask as usize) } == 0 {
+            return None;
+        }
+        return Some((u32::MAX, mask));
+    }
+    let node: u8 = asked.trim().parse().ok()?;
+    let mut mask = 0u64;
+    // SAFETY: an out pointer to a u64.
+    if unsafe { GetNumaNodeProcessorMask(node, &mut mask) } == 0 || mask == 0 {
+        return None;
+    }
+    // SAFETY: the current process's pseudo handle.
+    if unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask as usize) } == 0 {
+        return None;
+    }
+    Some((u32::from(node), mask))
+}
+
+/// Of each core's processors (`cores`: class and mask), the lowest.
+fn one_per_core(cores: &[(u8, u64)]) -> u64 {
+    cores.iter().map(|&(_, m)| m & m.wrapping_neg()).fold(0, |a, b| a | b)
+}
+
 /// What `LARP_CORES` asks for (the module's text).
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -744,6 +792,13 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_processor_of_each_core_is_its_lowest() {
+        assert_eq!(super::one_per_core(&[(0, 0b11), (0, 0b1100), (0, 0b11_0000)]), 0b01_0101);
+        assert_eq!(super::one_per_core(&[(0, 0b1), (1, 0b10)]), 0b11);
+        assert_eq!(super::one_per_core(&[]), 0);
+    }
+
     use super::{CONSOLE_PROCESSORS, largest_cache_mask};
 
     #[test]

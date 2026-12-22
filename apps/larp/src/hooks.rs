@@ -2875,7 +2875,9 @@ macro_rules! pop_density_hook {
                 "pushfq",
                 "sub rsp, 0x20",
                 "call qword ptr [rip + {orig}]",
-                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                // SSE, not VEX: runs on CPUs without AVX (Westmere). The same low lane and bits
+                // 127:32; YMM0's upper half is volatile across this call in the x64 ABI.
+                "mulss xmm0, dword ptr [rip + {scale}]",
                 "add rsp, 0x20",
                 "popfq",
                 "ret",
@@ -2949,6 +2951,27 @@ pub fn population(blake3_hex: &str, base: usize) {
     }
     larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
+#[cfg(test)]
+mod population_density_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    extern "C" fn two() -> f32 {
+        2.0
+    }
+
+    #[test]
+    fn the_density_hook_scales_the_original_result_on_any_x64_cpu() {
+        ORIG_VEHICLE_PARKED_DENSITY.store(two as usize, Ordering::SeqCst);
+        HOOK_TRAFFIC.store(1.5_f32.to_bits(), Ordering::SeqCst);
+        // The hook is called as the title calls the original: returns a float in xmm0.
+        let hook: extern "C" fn() -> f32 = unsafe { std::mem::transmute(vehicle_parked_density_hook as extern "C" fn()) };
+        assert_eq!(hook(), 3.0);
+        HOOK_TRAFFIC.store(1.0_f32.to_bits(), Ordering::SeqCst);
+        assert_eq!(hook(), 2.0);
+    }
 }
 
 #[cfg(test)]

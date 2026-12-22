@@ -178,6 +178,7 @@ extern "system" fn license_for_durables_async(
     if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
         said.push(id.to_string());
         tracing::info!(store_id = %id, owned, "store: durable licence asked");
+        super::gameinput::LOAD_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     drop(said);
     license_for(owned, block)

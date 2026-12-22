@@ -364,6 +364,58 @@ fn merged(pads: &[Option<PadState>]) -> PadState {
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
 /// a trigger or stick the keys drive taking the keys' value while held.
+/// Set when the title first asks for a store licence: the save is loading, the menu is behind.
+pub(crate) static LOAD_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Unattended test runs: `XCL_AUTO_PRESS_A=<delay>,<every>,<count>` (seconds) holds the pad's A
+/// for 0.3 s `delay` seconds after the startup pipeline compile ended, then every `every` seconds, at
+/// most `count` presses, until the save starts loading (`LOAD_STARTED`). Only ORed into the pad:
+/// the user's own keyboard, mouse and pad keep working. Off when unset.
+fn auto_press_a() -> bool {
+    use std::sync::OnceLock;
+    static PLAN: OnceLock<Option<(f64, f64, u32)>> = OnceLock::new();
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static SENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some((delay, every, count)) = *PLAN.get_or_init(|| {
+        let v = std::env::var("XCL_AUTO_PRESS_A").ok()?;
+        let n: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        Some((*n.first()?, n.get(1).copied().unwrap_or(60.0).max(1.0), n.get(2).copied().unwrap_or(4.0) as u32))
+    }) else {
+        return false;
+    };
+    if LOAD_STARTED.load(Ordering::Relaxed) || !larp_gpu::pipeline::startup_ended() {
+        return false;
+    }
+    let since = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+    let Some(press) = auto_press_due(since, delay, every, count) else {
+        return false;
+    };
+    if SENT.fetch_max(press + 1, Ordering::Relaxed) < press + 1 {
+        tracing::info!(press = press + 1, count, "auto press: A held for 0.3 s (XCL_AUTO_PRESS_A)");
+    }
+    true
+}
+
+/// Which press (0-based) holds A `since` seconds after startup ended, if any.
+fn auto_press_due(since: f64, delay: f64, every: f64, count: u32) -> Option<u32> {
+    let t = since - delay;
+    if t < 0.0 {
+        return None;
+    }
+    let press = (t / every) as u32;
+    (press < count && t - f64::from(press) * every <= 0.3).then_some(press)
+}
+
+#[test]
+fn auto_press_holds_a_briefly_at_each_due_time_and_stops_after_count() {
+    assert_eq!(auto_press_due(119.9, 120.0, 45.0, 3), None);
+    assert_eq!(auto_press_due(120.1, 120.0, 45.0, 3), Some(0));
+    assert_eq!(auto_press_due(120.5, 120.0, 45.0, 3), None);
+    assert_eq!(auto_press_due(165.2, 120.0, 45.0, 3), Some(1));
+    assert_eq!(auto_press_due(210.0, 120.0, 45.0, 3), Some(2));
+    assert_eq!(auto_press_due(255.0, 120.0, 45.0, 3), None);
+}
+
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     let or = |pad: f32, key: f32| if key != 0.0 { key } else { pad };
     PadState {
@@ -1681,7 +1733,11 @@ impl State {
             note_input(LastInput::KeyboardMouse);
         }
         let typed = self.taps.poll(typed, retain_taps, now);
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        let mut pad = with_keys(pad, &typed);
+        if !holding && auto_press_a() {
+            pad.buttons |= A;
+        }
+        self.update(devices, PAD, Some(Value::Pad(pad)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }

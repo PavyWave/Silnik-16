@@ -27,6 +27,7 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
+larp-westmere = { path = "../../crates/larp-westmere" }
 larp-ultrawide.workspace = true
 tracing.workspace = true
 

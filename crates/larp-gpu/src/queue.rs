@@ -790,10 +790,33 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
+/// `LARP_SLOW_EXECUTE_US=<n>` (diagnostics, a causality test): the first
+/// execute of each frame busy-spins `n` microseconds on the submitting
+/// thread before its work, as if its preparation cost that much more. The
+/// frame time's change says how much of the submission path the frame
+/// waits for. Unset or 0: nothing.
+fn slow_execute() {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let us = *US.get_or_init(|| std::env::var("LARP_SLOW_EXECUTE_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if us == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    if LAST.swap(frame, Ordering::Relaxed) == frame {
+        return;
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_micros(us);
+    while std::time::Instant::now() < until {
+        std::hint::spin_loop();
+    }
+}
+
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    slow_execute();
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.

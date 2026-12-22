@@ -1214,6 +1214,11 @@ pub fn holding_input() -> bool {
     gate_menu_input(make::startup_active(), PHASE_WAIT_INSTALLED.load(Ordering::Acquire))
 }
 
+/// Whether the startup pipeline compile has ended (the title's first menu follows).
+pub fn startup_ended() -> bool {
+    make::STARTUP_ENDED.load(Ordering::Relaxed)
+}
+
 pub(crate) fn startup_active() -> bool {
     make::startup_active()
 }

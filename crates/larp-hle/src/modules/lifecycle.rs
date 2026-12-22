@@ -174,6 +174,20 @@ extern "system" fn window_proc(
     // either; passed on, a WM_CLOSE reaches the title's procedure, which
     // destroys the window under the swap chain and frame generation.
     if larp_gpu::closes_game_window(hwnd, message, wparam) {
+        // Where the close came from: InSendMessageEx tells a message sent by another thread or
+        // process (ISMEX_SEND 1) from one posted or made by this thread's own input; SC_CLOSE's
+        // lparam holds the mouse position (0 from the keyboard); Alt and F4 as held right now.
+        // SAFETY: plain queries on this thread's message state and the keyboard.
+        let (sent, alt, f4, fg) = unsafe {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F4, VK_MENU};
+            (wm::InSendMessageEx(std::ptr::null_mut()), GetAsyncKeyState(VK_MENU as i32) as u16 >> 15, GetAsyncKeyState(VK_F4 as i32) as u16 >> 15, wm::GetForegroundWindow() == hwnd)
+        };
+        tracing::info!(
+            "title: window close request: message {:#x} ({}) wparam {wparam:#x} lparam {lparam:#x}; sent from another thread or process {}; Alt down {alt} F4 down {f4}; the game window in front {fg}",
+            message,
+            if message == wm::WM_CLOSE { "WM_CLOSE" } else { "WM_SYSCOMMAND SC_CLOSE" },
+            sent & 1
+        );
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -322,6 +336,7 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    larp_core::logging::flush();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

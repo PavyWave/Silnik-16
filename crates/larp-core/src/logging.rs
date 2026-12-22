@@ -60,19 +60,211 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+/// Log lines waiting for the writer thread: game threads (the frame thread logs every few
+/// seconds) only append here and never wait on the file, which can stall for seconds (S130: the
+/// frame thread 10 s in WriteFile, 1-2 fps). `LARP_LOG_SYNC=1` writes from the logging thread as
+/// before.
+mod queue {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// Past this much waiting, lines are counted and dropped instead of queued.
+    pub(super) const CAP: usize = 64 << 20;
+
+    pub(super) struct Queue {
+        pending: Mutex<Vec<u8>>,
+        ready: Condvar,
+        /// Held while bytes go to the sink, so they leave in the order they were queued.
+        writing: Mutex<()>,
+        dropped: AtomicU64,
+        cap: usize,
+    }
+
+    impl Queue {
+        pub(super) const fn new(cap: usize) -> Self {
+            Self { pending: Mutex::new(Vec::new()), ready: Condvar::new(), writing: Mutex::new(()), dropped: AtomicU64::new(0), cap }
+        }
+
+        #[cfg(test)]
+        pub(super) fn writing_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+            self.writing.lock().unwrap()
+        }
+
+        pub(super) fn push(&self, line: &[u8]) {
+            let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if p.len() + line.len() > self.cap {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            p.extend_from_slice(line);
+            drop(p);
+            self.ready.notify_one();
+        }
+
+        /// What is queued, with a note first for lines dropped since the last drain.
+        fn take(&self) -> Vec<u8> {
+            let mut out = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+            let dropped = self.dropped.swap(0, Ordering::Relaxed);
+            if dropped > 0 {
+                let note = format!("log: {dropped} lines dropped while the writer was behind (expected 0)\n");
+                out.splice(0..0, note.into_bytes());
+            }
+            out
+        }
+
+        /// Writes everything queued so far to `sink`. A writer that does not let go within
+        /// `patience` (a crash with other threads stopped) is not waited for.
+        pub(super) fn drain(&self, sink: &mut dyn Write, patience: Duration) {
+            let start = Instant::now();
+            let guard = loop {
+                match self.writing.try_lock() {
+                    Ok(g) => break Some(g),
+                    Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) if start.elapsed() < patience => std::thread::sleep(Duration::from_millis(1)),
+                    Err(std::sync::TryLockError::WouldBlock) => break None,
+                }
+            };
+            let bytes = self.take();
+            if !bytes.is_empty() {
+                let _ = sink.write_all(&bytes);
+                let _ = sink.flush();
+            }
+            drop(guard);
+        }
+
+        /// The writer thread: waits for lines, then writes them out.
+        fn run(&self, sink: &mut dyn Write) -> ! {
+            loop {
+                {
+                    let p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    drop(self.ready.wait_while(p, |p| p.is_empty() && self.dropped.load(Ordering::Relaxed) == 0));
+                }
+                self.drain(sink, Duration::MAX);
+            }
+        }
+    }
+
+    pub(super) static QUEUE: Queue = Queue::new(CAP);
+    static STARTED: OnceLock<bool> = OnceLock::new();
+
+    /// Starts the writer thread; false if it could not start (the caller writes directly).
+    pub(super) fn start() -> bool {
+        *STARTED.get_or_init(|| {
+            std::thread::Builder::new()
+                .name("larp log writer".into())
+                .spawn(|| QUEUE.run(&mut std::io::stderr()))
+                .is_ok()
+        })
+    }
+
+    pub(super) fn started() -> bool {
+        STARTED.get().copied().unwrap_or(false)
+    }
+
+    /// One event's bytes, queued whole when the formatter is done with it.
+    pub(super) struct Line(pub(super) Vec<u8>);
+
+    impl Write for Line {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for Line {
+        fn drop(&mut self) {
+            QUEUE.push(&self.0);
+        }
+    }
+}
+
+/// Writes out every queued log line now, on this thread (before writing to stderr directly,
+/// before the process ends). Waits at most half a second for a writer holding the file.
+pub fn flush() {
+    if queue::started() {
+        queue::QUEUE.drain(&mut std::io::stderr(), std::time::Duration::from_millis(500));
+    }
+}
+
+/// Flushes the log when dropped: held by `main`, so lines queued last are written when it returns.
+pub struct FlushOnDrop;
+
+impl Drop for FlushOnDrop {
+    fn drop(&mut self) {
+        flush();
+    }
+}
+
+fn queued_writer() -> queue::Line {
+    queue::Line(Vec::with_capacity(256))
+}
+
 pub fn init() {
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let sync = std::env::var("LARP_LOG_SYNC").is_ok_and(|v| v == "1");
+    let writer = if !sync && queue::start() {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(queued_writer)
+    } else {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr)
+    };
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_target(true)
-                .with_writer(std::io::stderr),
-        )
+        .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(writer))
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::queue::Queue;
+    use std::time::Duration;
+
+    #[test]
+    fn queued_lines_come_out_whole_and_in_order() {
+        let q = Queue::new(1 << 20);
+        q.push(b"one\n");
+        q.push(b"two\n");
+        let mut out = Vec::new();
+        q.drain(&mut out, Duration::from_millis(10));
+        assert_eq!(out, b"one\ntwo\n");
+        q.drain(&mut out, Duration::from_millis(10));
+        assert_eq!(out, b"one\ntwo\n", "nothing twice");
+    }
+
+    #[test]
+    fn lines_past_the_cap_are_dropped_and_counted() {
+        let q = Queue::new(8);
+        q.push(b"12345\n");
+        q.push(b"67890\n");
+        let mut out = Vec::new();
+        q.drain(&mut out, Duration::from_millis(10));
+        assert_eq!(String::from_utf8(out).unwrap(), "log: 1 lines dropped while the writer was behind (expected 0)\n12345\n");
+    }
+
+    #[test]
+    fn a_drain_does_not_wait_forever_on_a_stuck_writer() {
+        let q = Queue::new(1 << 20);
+        q.push(b"x\n");
+        // SAFETY of the test: the lock is held here as a stopped writer thread would hold it.
+        let held = q_writing(&q);
+        let mut out = Vec::new();
+        let t = std::time::Instant::now();
+        q.drain(&mut out, Duration::from_millis(50));
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(out, b"x\n");
+        drop(held);
+    }
+
+    fn q_writing(q: &Queue) -> std::sync::MutexGuard<'_, ()> {
+        q.writing_lock()
+    }
 }

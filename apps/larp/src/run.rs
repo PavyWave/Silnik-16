@@ -21,8 +21,15 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
+    // On a processor without AVX (Westmere): the address space the engine's stubs must reach,
+    // before anything large is allocated.
+    larp_westmere::larp::reserve(exe);
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
+    let mut prepared = larp_loader::prepare(&original)?;
+    // Westmere: the copy stays at the preferred base the engine's reviews were made for.
+    if larp_westmere::larp::keep_preferred_base(&mut prepared.bytes) {
+        tracing::info!("westmere: the title's copy is loaded at its preferred base (DYNAMIC_BASE cleared in the copy)");
+    }
     let hash = prepared.original_hash.to_hex();
     match larp_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -35,6 +42,7 @@ pub fn run(
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    larp_westmere::larp::before_map(exe);
     let image = larp_loader::load(&prepared, &images)?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
@@ -312,6 +320,30 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The Westmere engine, after every detour of VODKA's (it leaves bytes that differ from the
+    // file alone), before the title's first instruction.
+    let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("game_scarlett_master.exe");
+    // SAFETY: mapped and bound, no title code has run.
+    unsafe {
+        larp_westmere::larp::install(&larp_westmere::larp::Image {
+            file: exe, name: exe_name, base: image.base(), size: image.info().size_of_image as usize, is_main: true,
+        })
+    }
+    .map_err(anyhow::Error::msg)?;
+    for (name, dll) in &dlls {
+        let file = title_dir.join(name);
+        // SAFETY: as above.
+        unsafe {
+            larp_westmere::larp::install(&larp_westmere::larp::Image {
+                file: &file, name, base: dll.base(), size: dll.info().size_of_image as usize, is_main: false,
+            })
+        }
+        .map_err(anyhow::Error::msg)?;
+    }
+    larp_westmere::larp::start();
+    let _ = larp_loader::LOCATE_EXTRA.set(larp_westmere::westmere_block::crash_describe);
+    let _ = larp_westmere::log::FLUSH.set(larp_core::logging::flush);
+    let _ = larp_hle::modules::waits::releasers::GUEST_OF.set(larp_westmere::westmere_hot_region::sampled_guest);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
@@ -540,6 +572,14 @@ impl LateDlls {
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
                     set_image_path(dll.base(), &self.title_dir.join(name));
+                    let file = self.title_dir.join(name);
+                    // SAFETY: mapped and bound; its code runs only at attach, below.
+                    unsafe {
+                        larp_westmere::larp::install(&larp_westmere::larp::Image {
+                            file: &file, name, base: dll.base(), size: dll.info().size_of_image as usize, is_main: false,
+                        })
+                    }
+                    .map_err(anyhow::Error::msg)?;
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());

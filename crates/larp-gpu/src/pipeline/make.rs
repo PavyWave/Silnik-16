@@ -1507,7 +1507,11 @@ pub(super) fn startup_active() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
+/// Set once the startup compile has ended (the "startup queue drained" line).
+pub(super) static STARTUP_ENDED: AtomicBool = AtomicBool::new(false);
+
 fn end_startup() {
+    STARTUP_ENDED.store(true, Ordering::Relaxed);
     set_worker_phase(&HOLD, false);
     prebind::finish();
 }

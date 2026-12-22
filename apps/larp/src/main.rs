@@ -220,6 +220,10 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    let _flush_log = larp_core::logging::FlushOnDrop;
+    if let Some((node, mask)) = larp_hle::modules::placement::bind_node_from_env() {
+        tracing::info!(node, mask = format!("{mask:#x}"), "process bound (LARP_NODE; node 4294967295 = one processor per physical core)");
+    }
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
