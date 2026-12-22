@@ -351,6 +351,44 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+/// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
+/// move their coordinates up by 1/512 of a texel, so the host reads the texel the console's
+/// rounding grid reads at an edge (`lower`, `point_rounds`): the sun shadow's min/max pyramid,
+/// built one texel off on NVIDIA (dark 16x16 squares under soft shadows). From clancy-larp
+/// 5b8d3c9 (ka1qux, larp #4426), GPL-3.0.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
+/// AURA: under `LARP_SOFT_RT_MISS` every walk answers a miss, so a ray that only asks
+/// whether the sun reaches a point says yes everywhere, indoors too. For the irradiance
+/// cache's sun visibility (`IrradianceCache_ShadowTrace_WithFar`) that lit every room's
+/// indirect light and fog by the sun in daytime (white rooms, blown-out windows; gone at
+/// night). Its walks answer a hit instead: the sun's bounce is left to the cascaded shadow
+/// maps' direct light, and the sky's to the gather, which still answers a miss.
+/// `LARP_SOFT_RT_SUN_GI=1` gives the old answer.
+const OCCLUDED_WALKS: &[u64] = &[0xf607_780a_a8e5_02d0];
+
+fn occluded_walks_of(h: u64) -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let old = *OLD.get_or_init(|| {
+        std::env::var("LARP_SOFT_RT_SUN_GI").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    });
+    !old && crate::soft_rt_miss() && OCCLUDED_WALKS.contains(&h)
+}
+
+/// AURA: under `LARP_SOFT_RT_VOXELS` (with `LARP_SOFT_RT_MISS`) the walks of these programs march
+/// the host's voxel grid of the scene (`intersect.rs` `voxel_march`): the sun's visibility of
+/// the irradiance cache, the distant sun shadows with their leak plugs and upsamples, the
+/// laser lights' shadows. They only ask whether something is in the way; the programs that
+/// read what a ray hit (its instance, its material: the gathers, the reflections) keep a miss,
+/// as the grid has no materials.
+const VOXEL_WALKS: &[u64] = &[
+    0xf607_780a_a8e5_02d0, // CS_IrradianceCache_ShadowTrace_WithFar
+    0xa1b2_0bc4_7e3c_9597, // CS_RTDistantShadowTrace32_Tiled
+    0x1782_9ac7_1aab_4e8d, // CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled
+    0xe8c9_6235_8d86_2e3f, // CS_RTDistantShadowTraceLeakPlug32_Tiled
+    0xafee_a48b_bb99_13ad, // CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
+    0x32ed_072b_9f84_5048, // CS_LaserLightShadowRaytracing
+];
 
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -373,6 +411,12 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
+    /// [`OCCLUDED_WALKS`].
+    pub occluded_walks: bool,
+    /// [`VOXEL_WALKS`].
+    pub voxel_walks: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -393,6 +437,9 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        occluded_walks: occluded_walks_of(h),
+        voxel_walks: crate::soft_rt_miss() && crate::soft_rt_voxels() && VOXEL_WALKS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
@@ -422,6 +469,9 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            rounded_points: false,
+            occluded_walks: false,
+            voxel_walks: false,
             uint_buffer: None,
         }) };
 }
@@ -556,7 +606,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, rounded_points, occluded_walks, voxel_walks, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -580,6 +630,15 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         // as it was.
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        if rounded_points {
+            f.u64(10);
+        }
+        if occluded_walks {
+            f.u64(11);
+        }
+        if voxel_walks {
+            f.u64(12);
         }
         any = true;
     }

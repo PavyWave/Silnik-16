@@ -66,6 +66,8 @@ pub(crate) struct Shader {
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
     container: Vec<u8>,
+    /// Its parts in the stand-ins for traced light (`crate::ambient`, `crate::mirror`; from Darner).
+    pub(crate) lighting: crate::ambient::Parts,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
     /// First use by the pipeline workers, one bit each for the regular
@@ -175,11 +177,14 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
         Entry::Vacant(entry) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
+            crate::cardzones::note_name(&hash, &bytes); // AURA: names in the `LARP_CARD_TIMES` report
             let shader = Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                hash,
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
                 container: bytes.into_owned(),
+                lighting: crate::ambient::Parts::of(stage, &bytes),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 compile_started: Default::default(),
@@ -620,6 +625,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
         container: Vec::new(),
+        lighting: crate::ambient::Parts::default(),
         builder_spilled: OnceLock::new(),
         translated,
         compile_started: Default::default(),
@@ -716,6 +722,9 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
 /// one is dropped (`draw.rs`).
 /// Whether `shaders` are a pipeline of the structure builder.
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+    if larp_shader::soft_rt() {
+        return false;
+    }
     let [shader] = shaders else { return false };
     shader.is_builder_spilled()
 }
@@ -899,6 +908,33 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+}
+
+pub(crate) fn note_primary_gather_neutral_dispatch(p: &host::HostPipeline, kind: &'static str) {
+    if !crate::shader_replace::primary_gather_neutral_enabled() {
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if LOGGED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(stage) = p.stages.first() else {
+        return;
+    };
+    if stage.shader.hash != crate::shader_replace::PRIMARY_GATHER_HASH {
+        return;
+    }
+    if LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    tracing::warn!(
+        env = "LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL",
+        hash = crate::shader_replace::PRIMARY_GATHER_HASH,
+        shader = "Primary_GatherVBuffer_WithFar",
+        kind,
+        replaced = stage.translated().replaced,
+        "LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL: neutral stub dispatched in scene"
+    );
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1417,7 +1453,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), lighting: crate::ambient::Parts::default(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

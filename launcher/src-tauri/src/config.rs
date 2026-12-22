@@ -113,6 +113,14 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// AURA: ray tracing on cards without RT cores: "light", "full" or "off".
+    pub aura_ray_tracing: String,
+    /// AURA: ambient light for interiors without RT.
+    pub aura_interior_light: bool,
+    /// AURA: detail distance that follows the frame rate.
+    pub aura_auto_detail: bool,
+    /// AURA: the stream budget leaves small categories (people) alone.
+    pub aura_keep_small: bool,
 }
 
 impl Default for LaunchOptions {
@@ -152,6 +160,10 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            aura_ray_tracing: "light".into(),
+            aura_interior_light: true,
+            aura_auto_detail: true,
+            aura_keep_small: true,
         }
     }
 }
@@ -246,6 +258,8 @@ impl Config {
             .filter(|dir| !dir.as_os_str().is_empty())
             .flat_map(|dir| {
                 [
+                    dir.join("aura.exe"),
+                    dir.join("bin").join("aura.exe"),
                     dir.join("vodka.exe"),
                     dir.join("bin").join("vodka.exe"),
                     dir.join("larp.exe"),
@@ -495,11 +509,11 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the VODKA executable (vodka.exe)"
+                "Select the AURA executable (aura.exe)"
             );
             ensure!(
                 !is_launcher_exe(path),
-                "That is the launcher itself (vodka-launcher.exe). Select vodka.exe instead."
+                "That is the launcher itself (vodka-launcher.exe). Select aura.exe instead."
             );
         }
         "dataDir" => {
@@ -554,10 +568,13 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_vodka = dir.join("vodka.exe");
-        if beside_vodka.is_file() {
-            paths.larp_exe = beside_vodka;
-            return true;
+        // AURA: the core is aura.exe; vodka.exe is still taken when it is the only one.
+        for name in ["aura.exe", "vodka.exe"] {
+            let beside_core = dir.join(name);
+            if beside_core.is_file() {
+                paths.larp_exe = beside_core;
+                return true;
+            }
         }
     }
     false

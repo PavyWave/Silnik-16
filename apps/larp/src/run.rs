@@ -31,6 +31,7 @@ pub fn run(
         tracing::info!("westmere: the title's copy is loaded at its preferred base (DYNAMIC_BASE cleared in the copy)");
     }
     let hash = prepared.original_hash.to_hex();
+    println!("started        {}", larp_core::logging::local_now());
     match larp_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
@@ -296,6 +297,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
@@ -391,6 +393,9 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
             console_prebuild = original.unwrap_or(0);
         }
         tracing::debug!("hook: {symbol} (host ray tracing)");
+    }
+    if larp_shader::soft_rt() {
+        tracing::warn!("LARP_SOFT_RT: ray tracing in software: the walks are emulated, no structures are built");
     }
     bvh::now_hooked(console_prebuild);
     Ok(())

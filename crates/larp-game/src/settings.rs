@@ -289,7 +289,10 @@ impl Setting {
     /// variable: the output size, which the launcher passes through
     /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
     pub const fn at_launch(&self) -> bool {
-        matches!(self.target, Target::OutputSize { .. })
+        // AURA: the output size is in F10 and `settings.ini` again (the next start takes it),
+        // `LARP_RESOLUTION` still overrides it: AURA's launch scripts set no variable for it,
+        // and with the row hidden the size could not be changed at all.
+        false
     }
 }
 
@@ -523,7 +526,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; takes effect on restart).",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside aura.exe; takes effect on restart).",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,

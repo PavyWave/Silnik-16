@@ -26,6 +26,9 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+// AURA: Darner's stand-ins for traced light (`crate::ambient`, `crate::mirror`).
+mod lighting;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -3885,6 +3888,8 @@ impl State {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
         }
+        // A mirror's view without the title's rays (`lighting`, `crate::mirror`).
+        self.mirror_part(list, p);
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
             return false;
@@ -4324,6 +4329,17 @@ impl State {
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
                         // SAFETY: an open list; the structure lives while the list holds it.
+                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                        continue;
+                    }
+                    if srv && slot == larp_shader::emit::SLOT_VOXELS {
+                        // AURA: the voxel grid of the scene the shadow programs' walks march
+                        // (`crate::rtproxy`).
+                        let Some(gpu) = crate::rtproxy::voxels_address() else {
+                            once!("ray tracing proxies: a walk marches the voxel grid, which has no buffer: the program is left out");
+                            return false;
+                        };
+                        // SAFETY: an open list; the grid's buffers live as long as the process.
                         unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
                         continue;
                     }
@@ -5099,10 +5115,15 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque surfaces: ray tracing off (LARP_RAYMISS_KEEP=1 runs it)");
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        crate::pipeline::note_primary_gather_neutral_dispatch(p, "direct");
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -5148,6 +5169,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        // The stand-ins for traced light after the title's programs they follow (`lighting`).
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.lighting.ambient)
+            && ![x, y, z].contains(&0)
+        {
+            self.after_lighting(list, p, role);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -8002,6 +8029,10 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque surfaces: ray tracing off (LARP_RAYMISS_KEEP=1 runs it)");
+            return false;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -8220,6 +8251,14 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            crate::pipeline::note_primary_gather_neutral_dispatch(p, "indirect");
+            // The stand-in for reflections after the program that gives rays that found
+            // nothing the sky (`lighting`, `crate::ambient::Role::Miss`).
+            if let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Alpha)) =
+                p.stages.first().and_then(|s| s.shader.lighting.ambient)
+            {
+                self.after_lighting(list, p, role);
+            }
         } else {
             inc_drawn();
         }
