@@ -179,12 +179,13 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let hash = full.to_hex()[..16].to_owned();
             crate::cardzones::note_name(&hash, &bytes); // AURA: names in the `LARP_CARD_TIMES` report
+            let lighting = crate::ambient::Parts::of(stage, &bytes);
             let shader = Arc::new(Shader {
                 stage,
                 hash,
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
                 container: bytes.into_owned(),
-                lighting: crate::ambient::Parts::of(stage, &bytes),
+                lighting,
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 compile_started: Default::default(),

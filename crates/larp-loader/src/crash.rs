@@ -1125,6 +1125,7 @@ mod report_tests {
         assert!(diagnostic_bytes::<4>(end - 2).is_none());
         // SAFETY: release the entire reservation.
         assert_ne!(unsafe { VirtualFree(pages, 0, MEM_RELEASE) }, 0);
+    }
 }
 
 #[cfg(test)]

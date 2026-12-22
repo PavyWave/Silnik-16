@@ -92,7 +92,8 @@ fn export(s: &State) -> String {
         }
     }
     let path = share_path(s);
-    match save(&path, &out) {
+    let previous = super::read_settings(&path).ok().flatten();
+    match super::save(&path, previous.as_deref(), &out) {
         Ok(()) => format!("Exported {settings} settings and {controls} controls to {SHARE_FILE}."),
         Err(e) => format!("Not exported to {SHARE_FILE} ({e})."),
     }
