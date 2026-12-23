@@ -2335,8 +2335,14 @@ pub(crate) unsafe fn indirect_miss(ctx: &mut windows_sys::Win32::System::Diagnos
 /// The translation to continue in at guest `target` (translating its function the first time),
 /// or `target` itself.
 fn resolve_indirect(target: usize) -> usize {
-    if let Some(Some(native)) = CACHE.get().and_then(|c| c.read().ok()?.get(&target).copied()) {
-        return native;
+    let cached = CACHE.get().and_then(|c| c.read().ok().and_then(|c| c.get(&target).copied()));
+    if let Some(Some(native)) = cached {
+        // A cached translation must still lie in a live chunk arena. A guest target maps to
+        // itself, which is always allowed. Drop a stale/invalid entry before retranslating.
+        if native == target || translation_target_ok(native) {
+            return native;
+        }
+        reset_translation(target);
     }
     if functions_mode() {
         if let Some(native) = enter_function(target) {
@@ -2871,10 +2877,12 @@ fn enter_function(rip: usize) -> Option<usize> {
 
 /// Writes `jmp native` over the guest entry `begin` (while no title code runs).
 /// Writes each `jmp translation` of `writes` (entry, bytes) with every other thread of the process
-/// suspended, skipping an entry where a suspended thread's RIP is inside its five bytes; returns
-/// how many were skipped. Nothing is allocated while the threads are stopped (one may hold the
-/// heap's lock): the pages are made writable before and restored after.
-unsafe fn patch_entries_stopped(writes: &[(usize, [u8; 5])]) -> usize {
+/// suspended, skipping entries in `aimed` (a branch aims into `[entry, entry+5)`), skipping any
+/// whose encoded rel32 target is not a live translation in a chunk arena, and skipping an entry
+/// where a suspended thread's RIP is inside its five bytes; returns how many were skipped.
+/// Nothing is allocated while the threads are stopped (one may hold the heap's lock): the pages
+/// are made writable before and restored after.
+unsafe fn patch_entries_stopped(writes: &[(usize, [u8; 5])], aimed: &std::collections::HashSet<usize>) -> usize {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, GetThreadContext, CONTEXT, CONTEXT_CONTROL_AMD64};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
@@ -2885,21 +2893,27 @@ unsafe fn patch_entries_stopped(writes: &[(usize, [u8; 5])]) -> usize {
     }
     // A patch may only carry `jmp`/`call rel32` to a live, committed translation in a chunk
     // arena; anything else is left alone (the guest code stays as it was).
-    let all = writes.len();
-    let checked: Vec<(usize, [u8; 5])> = writes.iter().copied().filter(|(begin, bytes)| {
-        if !matches!(bytes[0], 0xe8 | 0xe9) {
-            return false;
+    let mut checked: Vec<(usize, [u8; 5])> = Vec::with_capacity(writes.len());
+    let mut aimed_skipped = 0usize;
+    let mut invalid = 0usize;
+    for &(begin, bytes) in writes {
+        if aimed.contains(&begin) {
+            aimed_skipped += 1;
+        } else if near_branch_target_ok(begin, &bytes) {
+            checked.push((begin, bytes));
+        } else {
+            invalid += 1;
         }
-        let target = (*begin + 5).wrapping_add_signed(i32::from_le_bytes(bytes[1..5].try_into().unwrap()) as isize);
-        translation_target_ok(target)
-    }).collect();
-    let invalid = all - checked.len();
+    }
+    if aimed_skipped > 0 {
+        crate::xlog_warn!("WESTMERE_FUNCTIONS: {aimed_skipped} entry patches skipped: a branch aims into their five bytes");
+    }
     if invalid > 0 {
         crate::xlog_warn!("WESTMERE_FUNCTIONS: {invalid} patches skipped: their target is not a live translation");
     }
     let writes = checked.as_slice();
     if writes.is_empty() {
-        return invalid;
+        return invalid + aimed_skipped;
     }
     let mut pages: Vec<usize> = writes.iter().flat_map(|(b, _)| [b & !0xfff, (b + 4) & !0xfff]).collect();
     pages.sort_unstable();
@@ -2948,7 +2962,7 @@ unsafe fn patch_entries_stopped(writes: &[(usize, [u8; 5])]) -> usize {
         CloseHandle(snap);
     }
     let unknown = rips.contains(&usize::MAX);
-    let mut skipped = invalid;
+    let mut skipped = invalid + aimed_skipped;
     for (begin, bytes) in writes.iter() {
         let page_ok = |a: usize| pages.binary_search(&(a & !0xfff)).is_ok_and(|i| old[i] != 0);
         if unknown || rips.iter().any(|&r| *begin < r && r < begin + 5) || !page_ok(*begin) || !page_ok(begin + 4) {
@@ -3003,12 +3017,39 @@ pub fn entry_original_code(rip: usize, out: &mut [u8]) -> bool {
     true
 }
 
-unsafe fn patch_entry(begin: usize, native: usize) -> Option<()> {
-    if !translation_target_ok(native) {
+/// Decodes a `jmp`/`call rel32` at `site` and returns its target.
+fn near_branch_target(site: usize, bytes: &[u8; 5]) -> Option<usize> {
+    if !matches!(bytes[0], 0xe8 | 0xe9) {
         return None;
     }
-    let d = frel32(begin + 5, native)?;
-    let bytes = [0xe9, d[0], d[1], d[2], d[3]];
+    let rel = i32::from_le_bytes(bytes[1..5].try_into().ok()?);
+    site.checked_add(5)?.checked_add_signed(rel as isize)
+}
+
+/// A `jmp`/`call rel32` may only be installed when its encoded target decodes back to a live
+/// translation in a chunk arena and re-encodes to the same bytes.
+fn near_branch_target_ok(site: usize, bytes: &[u8; 5]) -> bool {
+    let Some(target) = near_branch_target(site, bytes) else { return false };
+    let Some(next) = site.checked_add(5) else { return false };
+    translation_target_ok(target) && frel32(next, target).is_some_and(|d| bytes[1..5] == d)
+}
+
+/// Encodes `jmp target` (or `call target`) at `site` only when `target` lies in a live chunk
+/// arena and the written displacement decodes back to exactly that target.
+fn encode_near_branch(site: usize, opcode: u8, target: usize) -> Option<[u8; 5]> {
+    if !matches!(opcode, 0xe8 | 0xe9) || !translation_target_ok(target) {
+        return None;
+    }
+    let next = site.checked_add(5)?;
+    let d = frel32(next, target)?;
+    let bytes = [opcode, d[0], d[1], d[2], d[3]];
+    near_branch_target_ok(site, &bytes).then_some(bytes)
+}
+
+unsafe fn patch_entry(begin: usize, native: usize) -> Option<()> {
+    // Validate the target, encode, then decode the written rel32 back and require it to land
+    // strictly inside the live chunk arena again.
+    let bytes = encode_near_branch(begin, 0xe9, native)?;
     let original = std::ptr::read_unaligned(begin as *const [u8; 5]);
     remember_entry(begin, original, bytes);
     crate::larp::writable(begin, 5, |code| code.copy_from_slice(&bytes)).ok()?;
@@ -3017,8 +3058,10 @@ unsafe fn patch_entry(begin: usize, native: usize) -> Option<()> {
 }
 
 /// Entries (`entries` sorted) that some rel8/rel32 branch pattern in `code` (at `base`) aims
-/// into: a target in `entry + 1 .. entry + 5`. Byte patterns, not decoded code: coincidences
-/// count too.
+/// into: a target in `entry + 1 .. entry + 5`, or `entry` itself for a decoded branch internal
+/// to that entry's own function. A call/jump from elsewhere to the entry start is not aimed
+/// into: the installed `jmp translation` runs and redirects it. Byte patterns, not decoded
+/// code: coincidences count too.
 fn entries_aimed_into(code: &[u8], base: usize, entries: &[usize]) -> std::collections::HashSet<usize> {
     entries_aimed_into_with_rows(code, base, entries, &[])
 }
@@ -3044,12 +3087,6 @@ fn entries_aimed_into_with_anchors(code: &[u8], base: usize, entries: &[usize], 
     };
     let mut undecodable: Vec<(usize, usize)> = Vec::new();
     {
-        let mut check = |target: usize| {
-            let i = entries.partition_point(|&e| e < target);
-            if i > 0 && target - entries[i - 1] < 5 {
-                hit.insert(entries[i - 1]);
-            }
-        };
         for &(b, e) in rows {
             if b < base || e > base + code.len() || b >= e {
                 continue;
@@ -3065,7 +3102,15 @@ fn entries_aimed_into_with_anchors(code: &[u8], base: usize, entries: &[usize], 
                 if matches!(ins.flow_control(), FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch | FlowControl::Call)
                     && matches!(ins.op0_kind(), OpKind::NearBranch64)
                 {
-                    check(ins.near_branch_target() as usize);
+                    let target = ins.near_branch_target() as usize;
+                    let i = entries.partition_point(|&entry| entry <= target);
+                    if let Some(&entry) = i.checked_sub(1).map(|i| &entries[i]) {
+                        // an internal branch back to its own entry counts too; a call/jump from
+                        // another function to the entry start only runs the installed jump
+                        if target - entry < 5 && (target > entry || (b <= entry && entry < e)) {
+                            hit.insert(entry);
+                        }
+                    }
                 }
             }
         }
@@ -3144,7 +3189,7 @@ fn entries_aimed_into_with_anchors(code: &[u8], base: usize, entries: &[usize], 
         gap_start(at).unwrap_or(true)
     };
     let mut check = |target: usize| {
-        let i = entries.partition_point(|&e| e < target);
+        let i = entries.partition_point(|&entry| entry < target);
         if i > 0 && target - entries[i - 1] < 5 {
             hit.insert(entries[i - 1]);
         }
@@ -3153,7 +3198,7 @@ fn entries_aimed_into_with_anchors(code: &[u8], base: usize, entries: &[usize], 
         let at = base + p;
         match code[p] {
             0xe8 | 0xe9 if p + 5 <= n => check((at + 5).wrapping_add_signed(i32::from_le_bytes(code[p + 1..p + 5].try_into().unwrap()) as isize)),
-            0xeb | 0x70..=0x7f if p + 2 <= n && raw8(at) => check((at + 2).wrapping_add_signed(code[p + 1] as i8 as isize)),
+            0xeb | 0x70..=0x7f | 0xe0..=0xe3 if p + 2 <= n && raw8(at) => check((at + 2).wrapping_add_signed(code[p + 1] as i8 as isize)),
             0x0f if p + 6 <= n && (0x80..=0x8f).contains(&code[p + 1]) => check((at + 6).wrapping_add_signed(i32::from_le_bytes(code[p + 2..p + 6].try_into().unwrap()) as isize)),
             _ => {}
         }
@@ -3355,8 +3400,8 @@ pub fn preload() {
         }
         if !aimed.contains(begin) && live == source.as_slice() {
             let target = known.get(begin).copied().or_else(|| translated_at(*begin)).filter(|&native| translation_target_ok(native));
-            if let Some(d) = target.and_then(|native| frel32(*begin + 5, native)) {
-                writes.push((*begin, [0xe9, d[0], d[1], d[2], d[3]]));
+            if let Some(jump) = target.and_then(|native| encode_near_branch(*begin, 0xe9, native)) {
+                writes.push((*begin, jump));
             }
         }
     }
@@ -3372,14 +3417,14 @@ pub fn preload() {
             if live != [0xe8, now[0], now[1], now[2], now[3]] || writes.iter().any(|(w, _)| w + 5 > site && site + 5 > *w) {
                 continue;
             }
-            if let Some(d) = frel32(site + 5, native) {
-                writes.push((site, [0xe8, d[0], d[1], d[2], d[3]]));
+            if let Some(jump) = encode_near_branch(site, 0xe8, native) {
+                writes.push((site, jump));
                 rerouted += 1;
             }
         }
     }
     crate::xlog_info!("WESTMERE_FUNCTIONS: {rerouted} routed direct calls go to their callee's translation");
-    let skipped = unsafe { patch_entries_stopped(&writes) };
+    let skipped = unsafe { patch_entries_stopped(&writes, &aimed) };
     if skipped > 0 {
         crate::xlog_info!("WESTMERE_FUNCTIONS: {skipped} entries not patched: a thread was inside their first five bytes");
     }
@@ -6351,7 +6396,7 @@ mod tests {
             assert!(!t.is_null());
             std::thread::sleep(std::time::Duration::from_millis(50));
             let jmp = [0xe9, 0x10, 0, 0, 0];
-            let skipped = patch_entries_stopped(&[(page, jmp), (page + 0x100, jmp)]);
+            let skipped = patch_entries_stopped(&[(page, jmp), (page + 0x100, jmp)], &std::collections::HashSet::new());
             assert_eq!(skipped, 1);
             assert_eq!(std::slice::from_raw_parts(page as *const u8, 4), &[0x90, 0x90, 0xeb, 0xfe]);
             assert_eq!(std::slice::from_raw_parts((page + 0x100) as *const u8, 5), &jmp);
@@ -6374,15 +6419,41 @@ mod tests {
         register_test_arena(0x1000, page, 0x1000);
         assert!(translation_target_ok(page + 0x10), "inside the live arena");
         assert!(!translation_target_ok(page + 0x1000), "past what is allocated");
+        assert!(encode_near_branch(page, 0xe9, 0x129_4537b7).is_none(), "encoding refuses a target outside every arena");
+        let jump = encode_near_branch(page, 0xe9, page + 0x10).unwrap();
+        assert!(near_branch_target_ok(page, &jump), "the encoded rel32 decodes back into the live arena");
+        assert_eq!(near_branch_target(page, &jump), Some(page + 0x10));
         unsafe {
             assert!(patch_entry(page, 0x129_4537b7).is_none(), "an entry patch refuses an invalid target");
             assert!(patch_entry(page, page + 0x10).is_some());
         }
         // the write is only after the check: the earlier refused calls left the entry untouched
-        assert_eq!(unsafe { std::slice::from_raw_parts(page as *const u8, 1) }, &[0xe9]);
+        assert_eq!(unsafe { std::slice::from_raw_parts(page as *const u8, 5) }, &jump);
         unregister_test_arena(page);
         assert!(!translation_target_ok(page + 0x10), "the arena is gone");
+        assert!(!near_branch_target_ok(page, &jump), "an encoded rel32 is re-validated when installed");
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn entry_patches_skip_aimed_entries_and_non_arena_targets() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE};
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            register_test_arena(0x1000, page, 0x1000);
+            let good = encode_near_branch(page + 0x200, 0xe9, page + 0x10).unwrap();
+            let bad = [0xe9, 0x50, 0x46, 0xf2, 0xf1]; // decodes far below every arena
+            let mut aimed = std::collections::HashSet::new();
+            aimed.insert(page);
+            let skipped = patch_entries_stopped(&[(page, good), (page + 0x200, good), (page + 0x300, bad)], &aimed);
+            assert_eq!(skipped, 2);
+            assert_eq!(std::slice::from_raw_parts(page as *const u8, 5), &[0; 5], "an aimed entry is left alone");
+            assert_eq!(std::slice::from_raw_parts((page + 0x200) as *const u8, 5), &good, "a valid entry is patched");
+            assert_eq!(std::slice::from_raw_parts((page + 0x300) as *const u8, 5), &[0; 5], "a bad target is left alone");
+            unregister_test_arena(page);
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     #[test]
@@ -6584,6 +6655,24 @@ mod tests {
         code[0x10..0x19].copy_from_slice(&[0x90, 0x90, 0x90, 0x90, 0xc5, 0xf1, 0x74, 0x0a, 0xc3]);
         assert!(entries_aimed_into_with_anchors(&code, 0x2000, &[0x2020], &[], &[]).is_empty(), "inside a gap leaf's VEX");
         assert!(entries_aimed_into(&code, 0x2000, &[0x2020]).is_empty(), "the cc padding anchors the gap leaf");
+        // LOOP/JRCXZ rel8 branches aimed into the five bytes count too (entry + 2 here)
+        let mut code = vec![0xccu8; 0x40];
+        code[..3].copy_from_slice(&[0xe2, 0x10, 0xc3]); // loop 0x1012; ret
+        assert!(entries_aimed_into_with_rows(&code, 0x1000, &[0x1010], &[(0x1000, 0x1003)]).contains(&0x1010), "loop into the five bytes");
+        code[..3].copy_from_slice(&[0xe3, 0x10, 0xc3]); // jrcxz 0x1012; ret
+        assert!(entries_aimed_into_with_rows(&code, 0x1000, &[0x1010], &[(0x1000, 0x1003)]).contains(&0x1010), "jrcxz into the five bytes");
+        assert!(entries_aimed_into(&code, 0x1000, &[0x1010]).contains(&0x1010), "jrcxz pattern in a gap");
+        // an internal branch back to its own entry start counts ...
+        let mut code = vec![0xccu8; 0x40];
+        code[..3].copy_from_slice(&[0xe2, 0xfe, 0xc3]); // loop 0x1000; ret
+        assert!(entries_aimed_into_with_rows(&code, 0x1000, &[0x1000], &[(0x1000, 0x1003)]).contains(&0x1000), "internal loop to the entry");
+        code[..3].copy_from_slice(&[0xe3, 0xfe, 0xc3]); // jrcxz 0x1000; ret
+        assert!(entries_aimed_into_with_rows(&code, 0x1000, &[0x1000], &[(0x1000, 0x1003)]).contains(&0x1000), "internal jrcxz to the entry");
+        // ... but a direct call into another function's entry start does not: the installed jump runs
+        let mut code = vec![0xccu8; 0x40];
+        code[0x10..0x15].copy_from_slice(&[0xe8, 0x0b, 0x00, 0x00, 0x00]); // call 0x1020
+        assert!(entries_aimed_into_with_rows(&code, 0x1010, &[0x1020], &[(0x1010, 0x1015)]).is_empty(), "call to another entry");
+        assert!(entries_aimed_into(&code[0x10..0x15], 0x1010, &[0x1020]).is_empty(), "raw call to an entry start");
     }
 
     #[test]
