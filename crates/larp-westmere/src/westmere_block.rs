@@ -109,6 +109,19 @@ static CACHE: OnceLock<RwLock<HashMap<usize, Option<usize>>>> = OnceLock::new();
 /// Every published block, sorted by native address, never removed.
 static BLOCKS: RwLock<Vec<&'static Block>> = RwLock::new(Vec::new());
 static CHUNKS: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
+/// Live translation arenas, independent of `CHUNKS`' lock: `link_exits` runs with `CHUNKS`
+/// held and must validate a jump target without locking it again.
+#[derive(Clone, Copy)]
+struct ChunkArena {
+    image: usize,
+    rx: usize,
+    used: usize,
+}
+static ARENAS: RwLock<Vec<ChunkArena>> = RwLock::new(Vec::new());
+/// The title's base and the floor its translation chunks live above (the reserved arena space
+/// starts past the image; anything below is an uncommitted/foreign address, not a translation).
+const GAME_BASE: usize = 0x1_4000_0000;
+const ARENA_FLOOR: usize = 0x1_4d00_0000;
 static ENTERED: AtomicUsize = AtomicUsize::new(0);
 static TRANSLATED: AtomicUsize = AtomicUsize::new(0);
 static REFUSED: AtomicUsize = AtomicUsize::new(0);
@@ -136,7 +149,7 @@ pub fn enabled() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("XCL_WESTMERE_BLOCKS").is_ok_and(|v| matches!(v.trim(), "1" | "functions")) && !std::is_x86_feature_detected!("avx");
+        let on = std::env::var("XCL_WESTMERE_BLOCKS").is_ok_and(|v| matches!(v.trim(), "1" | "functions")) && !std::is_x86_feature_detected!("avx2");
         if on {
             install_hooks();
         }
@@ -347,17 +360,26 @@ pub fn enter(rip: usize, rsp: usize) -> Option<usize> {
         return hit;
     }
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(&hit) = cache.read().ok()?.get(&rip) {
-        if hit.is_some() {
-            ENTERED.fetch_add(1, Ordering::Relaxed);
+    let cached = cache.read().ok()?.get(&rip).copied();
+    if let Some(hit) = cached {
+        match hit {
+            Some(native) if translation_target_ok(native) => {
+                ENTERED.fetch_add(1, Ordering::Relaxed);
+                return Some(native);
+            }
+            Some(_) => { reset_translation(rip); }
+            None => return None,
         }
-        return hit;
     }
     let mut chunks = CHUNKS.lock().ok()?;
-    if let Some(&hit) = cache.read().ok()?.get(&rip) {
-        return hit;
+    let cached = cache.read().ok()?.get(&rip).copied();
+    if let Some(hit) = cached {
+        if hit.is_none_or(translation_target_ok) {
+            return hit;
+        }
+        reset_translation(rip);
     }
-    let made = translate(&mut chunks, rip);
+    let made = translate(&mut chunks, rip).filter(|&native| translation_target_ok(native));
     match made {
         Some(_) => { TRANSLATED.fetch_add(1, Ordering::Relaxed); }
         None => { REFUSED.fetch_add(1, Ordering::Relaxed); }
@@ -553,7 +575,7 @@ fn translate(chunks: &mut Vec<Chunk>, rip: usize) -> Option<usize> {
             blocks.insert(i, block);
         }
         chunk.add_function(row)?;
-        chunk.used = info_at + info.len() - chunk.rx;
+        chunk.set_used(info_at + info.len() - chunk.rx);
         return Some(at);
     }
     None
@@ -637,7 +659,19 @@ impl Chunk {
                 return None;
             }
             crate::xlog_info!("WESTMERE_BLOCKS: chunk of {} MiB at {rx:#x} for image {image:#x}", CHUNK >> 20);
+            if let Ok(mut arenas) = ARENAS.write() {
+                arenas.push(ChunkArena { image, rx, used: 0 });
+            }
             Some(Chunk { image, rx, rw, used: 0, table, count: 0, handle })
+        }
+    }
+
+    fn set_used(&mut self, used: usize) {
+        self.used = used;
+        if let Ok(mut arenas) = ARENAS.write() {
+            if let Some(a) = arenas.iter_mut().find(|a| a.rx == self.rx) {
+                a.used = used;
+            }
         }
     }
 
@@ -661,6 +695,104 @@ impl Chunk {
         unsafe { RtlGrowFunctionTable(self.handle, self.count) };
         Some(())
     }
+}
+
+/// Whether `native` is committed executable memory.
+fn executable_committed(native: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+        PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY};
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { VirtualQuery(native as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        return false;
+    }
+    info.State == MEM_COMMIT && matches!(info.Protect, PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+}
+
+/// Strict check for an address a translation may jump to or patch an entry with: it must fall
+/// inside a live chunk's allocated span (`rx..rx + used`) and be committed executable code, and
+/// the title's arenas are all at or above `ARENA_FLOOR` (never below `GAME_BASE`). Tests that
+/// map fake images at low addresses keep their arena's own range only.
+fn translation_target_ok(native: usize) -> bool {
+    let Ok(arenas) = ARENAS.read() else { return false };
+    let Some(arena) = arenas.iter().find(|a| a.used > 0 && native >= a.rx && native < a.rx.saturating_add(a.used)) else {
+        return false;
+    };
+    let image = arena.image;
+    drop(arenas);
+    if native < GAME_BASE && image >= GAME_BASE {
+        return false;
+    }
+    #[cfg(not(test))]
+    if native < GAME_BASE || native < ARENA_FLOOR {
+        return false;
+    }
+    #[cfg(test)]
+    if image >= GAME_BASE && native < ARENA_FLOOR {
+        return false;
+    }
+    executable_committed(native)
+}
+
+#[cfg(test)]
+fn register_test_arena(image: usize, rx: usize, used: usize) {
+    if let Ok(mut arenas) = ARENAS.write() {
+        arenas.push(ChunkArena { image, rx, used });
+    }
+}
+
+#[cfg(test)]
+fn unregister_test_arena(rx: usize) {
+    if let Ok(mut arenas) = ARENAS.write() {
+        arenas.retain(|a| a.rx != rx);
+    }
+}
+
+/// Drops a cached translation whose native address no longer belongs to a live arena, so the
+/// next trap rebuilds it instead of jumping to stale/uncommitted memory.
+fn reset_translation(g: usize) {
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    let mut dropped = false;
+    if let Some(cache) = CACHE.get() {
+        if let Ok(mut cache) = cache.write() {
+            if cache.get(&g).is_some_and(|v| v.is_some()) {
+                cache.insert(g, None);
+                dropped = true;
+            }
+        }
+    }
+    if let Some(map) = FUNCTIONS.get() {
+        if let Ok(mut map) = map.write() {
+            if map.get(&g).is_some_and(|&n| !translation_target_ok(n)) {
+                map.remove(&g);
+                dropped = true;
+            }
+        }
+    }
+    if dropped {
+        let n = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            crate::xlog_warn!("WESTMERE_FUNCTIONS: dropped a stale translation target for {} ({n})", crate::modules::describe_address(g));
+        }
+    }
+}
+
+/// Snapshot of `functions()` without entries pointing outside the live arenas (those are removed
+/// from the map too).
+fn valid_functions() -> Option<HashMap<usize, usize>> {
+    let mut known = functions().read().ok()?.clone();
+    if known.values().all(|&n| translation_target_ok(n)) {
+        return Some(known);
+    }
+    let bad: Vec<usize> = known.iter().filter_map(|(&g, &n)| (!translation_target_ok(n)).then_some(g)).collect();
+    if let Ok(mut f) = functions().write() {
+        for &g in &bad {
+            if f.get(&g).is_some_and(|&n| !translation_target_ok(n)) {
+                f.remove(&g);
+            }
+        }
+    }
+    known.retain(|_, &mut n| translation_target_ok(n));
+    Some(known)
 }
 
 #[link(name = "ntdll")]
@@ -1942,7 +2074,7 @@ fn translate_function(chunks: &mut Vec<Chunk>, image: usize, entry: [u32; 3], se
         }
         let chunk = chunks.iter_mut().rev().find(|c| c.image == image)?;
         let at = chunk.rx + chunk.used.next_multiple_of(16);
-        let known = functions().read().ok()?.clone();
+        let known = valid_functions()?;
         // `XCL_WESTMERE_FUNCTION_NOCHAIN=1` (diagnosis): calls go to the guest function.
         let chain = !std::env::var("XCL_WESTMERE_FUNCTION_NOCHAIN").is_ok_and(|v| v == "1");
         let call_target = |g: usize| if chain { known.get(&g).copied().unwrap_or(g) } else { g };
@@ -1970,7 +2102,7 @@ fn translate_function(chunks: &mut Vec<Chunk>, image: usize, entry: [u32; 3], se
             blocks.insert(i, block);
         }
         chunk.add_function(row)?;
-        chunk.used = info_at + info.len() - chunk.rx;
+        chunk.set_used(info_at + info.len() - chunk.rx);
         {
             let mut cache = CACHE.get_or_init(|| RwLock::new(HashMap::new())).write().ok()?;
             for (&g, &o) in &stub.offsets {
@@ -2011,9 +2143,15 @@ fn exit_links() -> bool {
     *ON.get_or_init(|| !std::env::var("XCL_WESTMERE_EXIT_LINKS").is_ok_and(|v| v.trim() == "0"))
 }
 
-/// The translation entry for guest `g` (an exact-state point), if one is published.
+/// The translation entry for guest `g` (an exact-state point), if one is published and its
+/// native address still lies in a live executable arena. A stale mapping is dropped.
 fn translated_at(g: usize) -> Option<usize> {
-    CACHE.get()?.read().ok()?.get(&g).copied().flatten()
+    let native = CACHE.get()?.read().ok()?.get(&g).copied().flatten()?;
+    if translation_target_ok(native) {
+        return Some(native);
+    }
+    reset_translation(g);
+    None
 }
 
 thread_local! {
@@ -2054,6 +2192,9 @@ static EXIT_LINKS: AtomicUsize = AtomicUsize::new(0);
 /// one 4-byte store (atomic: the field never crosses a cache line), so a thread running the jump
 /// meanwhile takes either the guest target or its translation, which continue alike.
 unsafe fn relink(field: usize, rw: usize, native: usize) {
+    if !translation_target_ok(native) {
+        return;
+    }
     let Some(value) = frel32(field + 4, native) else { return };
     let value = u32::from_le_bytes(value);
     std::arch::asm!("mov dword ptr [{p}], {v:e}", p = in(reg) rw, v = in(reg) value, options(nostack, preserves_flags));
@@ -2338,7 +2479,7 @@ fn translate_piece(chunks: &mut Vec<Chunk>, image: usize, begin: usize, end: usi
         }
         let chunk = chunks.iter_mut().rev().find(|c| c.image == image)?;
         let at = chunk.rx + chunk.used.next_multiple_of(16);
-        let known = functions().read().ok()?.clone();
+        let known = valid_functions()?;
         let call_target = |g: usize| known.get(&g).copied().unwrap_or(g);
         let exit_target = |g: usize| if exit_links() { translated_at(g) } else { None };
         let stub = emit_linked(source, &plan, at, env.as_ref(), &call_target, &exit_target)?;
@@ -2364,7 +2505,7 @@ fn translate_piece(chunks: &mut Vec<Chunk>, image: usize, begin: usize, end: usi
             let i = blocks.partition_point(|b| b.native < at);
             blocks.insert(i, block);
         }
-        chunk.used = info_at + info.len() - chunk.rx;
+        chunk.set_used(info_at + info.len() - chunk.rx);
         {
             let mut cache = CACHE.get_or_init(|| RwLock::new(HashMap::new())).write().ok()?;
             let entries = stub.offsets.iter().filter(|(&g, _)| !detoured(g)).filter_map(|(&g, &o)| if !stub.inner_only.contains(&g) { Some((g, o)) } else { stub.entry_stubs.get(&g).map(|&e| (g, e)) });
@@ -2399,7 +2540,11 @@ static LISTED: OnceLock<(usize, std::collections::BTreeSet<u32>)> = OnceLock::ne
 /// instruction itself when it is at least 5 bytes long (the entry jump then lies within that one
 /// instruction: no branch aims there and no return address points there).
 fn enter_function_from(rip: usize, rsp: usize) -> Option<usize> {
-    let hit = enter_function(rip);
+    let hit = enter_function(rip).filter(|&native| translation_target_ok(native));
+    if hit.is_none() && CACHE.get().and_then(|c| c.read().ok()?.get(&rip).copied().flatten()).is_some() {
+        // Invalid target that slipped into the cache: reset it; the next trap rebuilds.
+        reset_translation(rip);
+    }
     let first = hit.is_some() && EXAMINED.try_with(|e| e.borrow_mut().insert(rip)).unwrap_or(false);
     if first && leaf_code() && exit_links() {
         if let Some((image, None)) = function_at(rip) {
@@ -2701,11 +2846,17 @@ fn enter_function(rip: usize) -> Option<usize> {
     #[cfg(test)]
     TEST_ENTERED_AT.with(|v| v.borrow_mut().push(rip));
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(&hit) = cache.read().ok()?.get(&rip) {
-        if hit.is_some() {
-            ENTERED.fetch_add(1, Ordering::Relaxed);
+    let cached = cache.read().ok()?.get(&rip).copied();
+    if let Some(hit) = cached {
+        match hit {
+            Some(native) if translation_target_ok(native) => {
+                ENTERED.fetch_add(1, Ordering::Relaxed);
+                return Some(native);
+            }
+            // A mapping outside the live arenas: drop it and translate again below.
+            Some(_) => { reset_translation(rip); }
+            None => return None,
         }
-        return hit;
     }
     let _ = (|| {
         let (image, entry) = function_at(rip)?;
@@ -2718,7 +2869,12 @@ fn enter_function(rip: usize) -> Option<usize> {
         drain_leaf_queue(&mut chunks);
         r
     })();
-    let hit = cache.read().ok()?.get(&rip).copied().flatten();
+    let hit = cache.read().ok()?.get(&rip).copied().flatten().filter(|&native| translation_target_ok(native));
+    if hit.is_none() {
+        if cache.read().ok().is_some_and(|c| c.get(&rip).is_some_and(|v| v.is_some())) {
+            reset_translation(rip);
+        }
+    }
     match hit {
         Some(_) => { ENTERED.fetch_add(1, Ordering::Relaxed); }
         None => {
@@ -2747,6 +2903,24 @@ unsafe fn patch_entries_stopped(writes: &[(usize, [u8; 5])]) -> usize {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
     if writes.is_empty() {
         return 0;
+    }
+    // A patch may only carry `jmp`/`call rel32` to a live, committed translation in a chunk
+    // arena; anything else is left alone (the guest code stays as it was).
+    let all = writes.len();
+    let checked: Vec<(usize, [u8; 5])> = writes.iter().copied().filter(|(begin, bytes)| {
+        if !matches!(bytes[0], 0xe8 | 0xe9) {
+            return false;
+        }
+        let target = (*begin + 5).wrapping_add_signed(i32::from_le_bytes(bytes[1..5].try_into().unwrap()) as isize);
+        translation_target_ok(target)
+    }).collect();
+    let invalid = all - checked.len();
+    if invalid > 0 {
+        crate::xlog_warn!("WESTMERE_FUNCTIONS: {invalid} patches skipped: their target is not a live translation");
+    }
+    let writes = checked.as_slice();
+    if writes.is_empty() {
+        return invalid;
     }
     let mut pages: Vec<usize> = writes.iter().flat_map(|(b, _)| [b & !0xfff, (b + 4) & !0xfff]).collect();
     pages.sort_unstable();
@@ -2795,7 +2969,7 @@ unsafe fn patch_entries_stopped(writes: &[(usize, [u8; 5])]) -> usize {
         CloseHandle(snap);
     }
     let unknown = rips.contains(&usize::MAX);
-    let mut skipped = 0;
+    let mut skipped = invalid;
     for (begin, bytes) in writes.iter() {
         let page_ok = |a: usize| pages.binary_search(&(a & !0xfff)).is_ok_and(|i| old[i] != 0);
         if unknown || rips.iter().any(|&r| *begin < r && r < begin + 5) || !page_ok(*begin) || !page_ok(begin + 4) {
@@ -2851,6 +3025,9 @@ pub fn entry_original_code(rip: usize, out: &mut [u8]) -> bool {
 }
 
 unsafe fn patch_entry(begin: usize, native: usize) -> Option<()> {
+    if !translation_target_ok(native) {
+        return None;
+    }
     let d = frel32(begin + 5, native)?;
     let bytes = [0xe9, d[0], d[1], d[2], d[3]];
     let original = std::ptr::read_unaligned(begin as *const [u8; 5]);
@@ -2871,8 +3048,15 @@ fn entries_aimed_into(code: &[u8], base: usize, entries: &[usize]) -> std::colle
 /// one, its decoded branches (rel8 and rel32) count; rel8 patterns only outside any (S96: rel8
 /// coincidences kept 4,449 entries from their jumps, among them +0x4db5c70, 3.4M traps; the
 /// decoded branches aim into 687). Rel32 patterns count everywhere. A function whose bytes do not
-/// decode keeps the patterns.
+/// decode keeps the patterns. Outside rows, a raw rel8 pattern counts only at an instruction
+/// start found by decoding from the nearest anchor (a listed entry or a 16-byte boundary after
+/// `cc` padding); without an anchor, or when the bytes before it do not decode, it counts
+/// conservatively as before.
 fn entries_aimed_into_with_rows(code: &[u8], base: usize, entries: &[usize], rows: &[(usize, usize)]) -> std::collections::HashSet<usize> {
+    entries_aimed_into_with_anchors(code, base, entries, entries, rows)
+}
+
+fn entries_aimed_into_with_anchors(code: &[u8], base: usize, entries: &[usize], listed: &[usize], rows: &[(usize, usize)]) -> std::collections::HashSet<usize> {
     use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
     let mut hit = std::collections::HashSet::new();
     let decoded = |at: usize| {
@@ -2907,20 +3091,70 @@ fn entries_aimed_into_with_rows(code: &[u8], base: usize, entries: &[usize], row
             }
         }
     }
-    let raw8 = |at: usize| !decoded(at) || undecodable.iter().any(|r| r.0 <= at && at < r.1);
-    let mut check = |target: usize| {
-        let i = entries.partition_point(|&e| e < target);
-        if i > 0 && target - entries[i - 1] < 5 {
-            hit.insert(entries[i - 1]);
-        }
-    };
-    let mut check = |target: usize| {
-        let i = entries.partition_point(|&e| e < target);
-        if i > 0 && target - entries[i - 1] < 5 {
-            hit.insert(entries[i - 1]);
-        }
-    };
     let n = code.len();
+    let end = base + n;
+    // Gap instruction starts: listed function entries and 16-byte boundaries right after `int3`
+    // padding. A gap leaf's own entry (`padded_entry` in reverse) is usually the latter.
+    let mut anchors: Vec<usize> = entries.iter().chain(listed).copied().filter(|&a| a >= base && a < end).collect();
+    let mut a = (base + 15) & !15;
+    while a < end {
+        let p = a - base;
+        if p >= 2 && code[p - 1] == 0xcc && code[p - 2] == 0xcc && code[p] != 0xcc {
+            anchors.push(a);
+        }
+        a += 16;
+    }
+    anchors.sort_unstable();
+    anchors.dedup();
+    // Whether `at`, outside a decoded row, is an instruction start by linear decode from the
+    // nearest anchor at or below it: Some(true) start, Some(false) inside an instruction, None
+    // no anchor/no clean decode (caller keeps the raw pattern).
+    let gap_start = |at: usize| -> Option<bool> {
+        let i = anchors.partition_point(|&a| a <= at);
+        let anchor = *anchors.get(i.checked_sub(1)?)?;
+        if at - anchor > 0x10000 {
+            return None;
+        }
+        // include enough bytes past `at` to decode an instruction that starts before it
+        let stop = (at - base + 15).min(code.len());
+        let mut d = Decoder::with_ip(64, &code[anchor - base..stop], anchor as u64, DecoderOptions::NONE);
+        let mut ip = anchor;
+        loop {
+            if ip == at {
+                return Some(true);
+            }
+            if ip > at || !d.can_decode() {
+                return None;
+            }
+            let ins = d.decode();
+            if ins.is_invalid() {
+                return None;
+            }
+            let next = ins.next_ip() as usize;
+            if next <= ip {
+                return None;
+            }
+            if next > at {
+                return Some(false);
+            }
+            ip = next;
+        }
+    };
+    let raw8 = |at: usize| {
+        if undecodable.iter().any(|r| r.0 <= at && at < r.1) {
+            return true;
+        }
+        if decoded(at) {
+            return false;
+        }
+        gap_start(at).unwrap_or(true)
+    };
+    let mut check = |target: usize| {
+        let i = entries.partition_point(|&e| e < target);
+        if i > 0 && target - entries[i - 1] < 5 {
+            hit.insert(entries[i - 1]);
+        }
+    };
     for p in 0..n {
         let at = base + p;
         match code[p] {
@@ -3093,6 +3327,7 @@ pub fn preload() {
     // `jmp stub` and INT3 (session 60: a branch hidden so reached entry+1 of a patched entry).
     let mut aimed = std::collections::HashSet::new();
     let rows: Vec<(usize, usize)> = pdata(main.base).map_or(Vec::new(), |t| t.iter().map(|r| (main.base + r[0] as usize, main.base + r[1] as usize)).collect());
+    let listed_anchors: Vec<usize> = rvas.iter().map(|r| main.base + *r as usize).collect();
     unsafe {
         let base = main.base;
         let pe = base + *((base + 0x3c) as *const u32) as usize;
@@ -3103,11 +3338,11 @@ pub fn preload() {
             let (size, va, flags) = (*((h + 8) as *const u32) as usize, *((h + 12) as *const u32) as usize, *((h + 36) as *const u32));
             if flags & 0x2000_0000 != 0 && va + size <= main.size {
                 let code = guest_source(base + va, base + va + size);
-                aimed.extend(entries_aimed_into_with_rows(&code, base + va, &patchable, &rows));
+                aimed.extend(entries_aimed_into_with_anchors(&code, base + va, &patchable, &listed_anchors, &rows));
             }
         }
     }
-    let known = functions().read().map(|f| f.clone()).unwrap_or_default();
+    let known = valid_functions().unwrap_or_default();
     let mut writes: Vec<(usize, [u8; 5])> = Vec::new();
     let mut unpatched = 0usize;
     for begin in &patchable {
@@ -3125,7 +3360,8 @@ pub fn preload() {
                 if aimed.contains(begin) { "a branch aims into its five bytes".to_string() } else { format!("live {live:02x?}, the guest's {source:02x?}") });
         }
         if !aimed.contains(begin) && live == source.as_slice() {
-            if let Some(d) = known.get(begin).copied().or_else(|| translated_at(*begin)).and_then(|native| frel32(*begin + 5, native)) {
+            let target = known.get(begin).copied().or_else(|| translated_at(*begin)).filter(|&native| translation_target_ok(native));
+            if let Some(d) = target.and_then(|native| frel32(*begin + 5, native)) {
                 writes.push((*begin, [0xe9, d[0], d[1], d[2], d[3]]));
             }
         }
@@ -3136,7 +3372,7 @@ pub fn preload() {
     let mut rerouted = 0usize;
     if let Ok(sites) = ROUTED_SITES.lock() {
         for &(site, target, entry) in sites.iter() {
-            let Some(native) = known.get(&target).copied().or_else(|| translated_at(target)) else { continue };
+            let Some(native) = known.get(&target).copied().or_else(|| translated_at(target)).filter(|&native| translation_target_ok(native)) else { continue };
             let live = unsafe { std::ptr::read_unaligned(site as *const [u8; 5]) };
             let Some(now) = frel32(site + 5, entry) else { continue };
             if live != [0xe8, now[0], now[1], now[2], now[3]] || writes.iter().any(|(w, _)| w + 5 > site && site + 5 > *w) {
@@ -3278,7 +3514,9 @@ mod tests {
     /// store inside a cache line.
     #[test]
     fn a_detours_jump_back_goes_on_in_the_translation() {
-        let (begin, len, native) = (0x7_7100_0000usize, 12usize, 0x7_7200_0040usize);
+        let (begin, len, native) = (0x7_7100_0000usize, 12usize, retarget_detour as *const () as usize);
+        let arena = native & !0xfff;
+        register_test_arena(0x1000, arena, 0x1000);
         let mut page = vec![0u64; 64];
         let base = (page.as_mut_ptr() as usize).next_multiple_of(64);
         let run = |field: usize, value: usize| -> usize {
@@ -3294,6 +3532,7 @@ mod tests {
         assert_eq!(run(base + 16, begin + len + 1), begin + len + 1, "another target: left");
         assert_eq!(run(base + 60, begin + len), begin + len, "across a cache line: left");
         drop(page);
+        unregister_test_arena(arena);
     }
 
     /// Displaced bytes of a detoured function are no translation's entry (`DETOURED`): the hook
@@ -6109,6 +6348,7 @@ mod tests {
         unsafe {
             let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
             assert_ne!(page, 0);
+            register_test_arena(0x1000, page, 0x1000);
             // entry A at +0: nop; nop; jmp $ (a thread spins at A+2); entry B at +0x100: ret
             std::ptr::copy_nonoverlapping([0x90u8, 0x90, 0xeb, 0xfe].as_ptr(), page as *mut u8, 4);
             *((page + 0x100) as *mut u8) = 0xc3;
@@ -6125,8 +6365,30 @@ mod tests {
             std::ptr::write_volatile((page + 2) as *mut u8, 0xc3);
             assert_eq!(WaitForSingleObject(t, 5000), 0);
             windows_sys::Win32::Foundation::CloseHandle(t);
+            unregister_test_arena(page);
             VirtualFree(page as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn translation_targets_must_lie_in_a_live_executable_arena() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE};
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize };
+        assert_ne!(page, 0);
+        assert!(!translation_target_ok(page + 0x10), "not in any arena");
+        assert!(!translation_target_ok(0x129_4537b7), "below the title's image");
+        register_test_arena(0x1000, page, 0x1000);
+        assert!(translation_target_ok(page + 0x10), "inside the live arena");
+        assert!(!translation_target_ok(page + 0x1000), "past what is allocated");
+        unsafe {
+            assert!(patch_entry(page, 0x129_4537b7).is_none(), "an entry patch refuses an invalid target");
+            assert!(patch_entry(page, page + 0x10).is_some());
+        }
+        // the write is only after the check: the earlier refused calls left the entry untouched
+        assert_eq!(unsafe { std::slice::from_raw_parts(page as *const u8, 1) }, &[0xe9]);
+        unregister_test_arena(page);
+        assert!(!translation_target_ok(page + 0x10), "the arena is gone");
+        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]
@@ -6314,6 +6576,20 @@ mod tests {
         let mut code = vec![0xccu8; 0x40];
         code[..4].copy_from_slice(&[0x06, 0x90, 0x75, 0x0d]); // 06: invalid in 64-bit mode; jne -> 0x1011
         assert!(entries_aimed_into_with_rows(&code, 0x1000, &[0x1010], &[(0x1000, 0x1008)]).contains(&0x1010));
+        // outside any row, a `74 0a` byte pair inside a VEX instruction (`c5 f1 74 0a` at
+        // 0x2004, byte 0x74 at 0x2006 aims at 0x2012) is not a branch: decoding from the listed
+        // entry 0x2000 puts 0x2006 inside the VEX. Without an anchor the raw pattern still counts.
+        let mut code = vec![0xccu8; 0x40];
+        code[..9].copy_from_slice(&[0x90, 0x90, 0x90, 0x90, 0xc5, 0xf1, 0x74, 0x0a, 0xc3]);
+        let entries = [0x2010usize];
+        assert!(entries_aimed_into(&code, 0x2000, &entries).contains(&0x2010), "the pattern alone");
+        assert!(entries_aimed_into_with_anchors(&code, 0x2000, &entries, &[0x2000, 0x2010], &[]).is_empty(), "inside a VEX instruction");
+        // the same at a gap leaf starting on a 16-byte boundary after `cc` padding (0x2010), its
+        // entry not listed: the padding itself is the anchor
+        let mut code = vec![0xccu8; 0x40];
+        code[0x10..0x19].copy_from_slice(&[0x90, 0x90, 0x90, 0x90, 0xc5, 0xf1, 0x74, 0x0a, 0xc3]);
+        assert!(entries_aimed_into_with_anchors(&code, 0x2000, &[0x2020], &[], &[]).is_empty(), "inside a gap leaf's VEX");
+        assert!(entries_aimed_into(&code, 0x2000, &[0x2020]).is_empty(), "the cc padding anchors the gap leaf");
     }
 
     #[test]

@@ -747,7 +747,7 @@ pub(crate) unsafe fn emulate_console_only(ctx: &mut windows_sys::Win32::System::
     static CACHED_REGISTERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !in_region && matches!(code.first().copied(), Some(0xc4 | 0xc5))
         && *CACHED_REGISTERS.get_or_init(|| std::env::var("XCL_WESTMERE_CACHED_REGISTERS").is_ok_and(|v| v == "1")
-            && !std::is_x86_feature_detected!("avx")) {
+            && !std::is_x86_feature_detected!("avx2")) {
         // Never batch across a page, even when the adjacent page is readable.
         let len = selective_avx::cached_register_window(rip).min(remaining);
         let window = std::slice::from_raw_parts(rip as *const u8, len);
@@ -803,7 +803,7 @@ pub(crate) unsafe fn emulate_console_only(ctx: &mut windows_sys::Win32::System::
 
     // Opt-in prototype; never intercept native AVX hosts or unknown opcodes.
     static SELECTIVE_AVX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if (*SELECTIVE_AVX.get_or_init(|| std::env::var("XCL_SELECTIVE_AVX").is_ok_and(|v| v == "1") && !std::is_x86_feature_detected!("avx"))
+    if (*SELECTIVE_AVX.get_or_init(|| std::env::var("XCL_SELECTIVE_AVX").is_ok_and(|v| v == "1") && !std::is_x86_feature_detected!("avx2"))
             || test_selective_avx())
         && matches!(code.first().copied(), Some(0xc4 | 0xc5))
     {
@@ -2801,7 +2801,7 @@ pub(crate) fn westmere_review_registry() -> Option<&'static westmere_runtime::Re
     WESTMERE_REGISTRY.get()
 }
 pub(crate) fn westmere_initialize() {
-    if std::is_x86_feature_detected!("avx") {return;}
+    if std::is_x86_feature_detected!("avx2") {return;}
     let Some(dir)=std::env::var_os("XCL_WESTMERE_REGISTRY_DIR") else {return;};
     match westmere_runtime::Registry::load(std::path::Path::new(&dir)) {
         Ok(r)=>{let n=r.len();if WESTMERE_REGISTRY.set(r).is_ok(){crate::xlog_info!("WESTMERE_REGISTRY: {n} observed encodings loaded; bounded memory, masked loads and basic SSE arithmetic active");}},

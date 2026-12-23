@@ -32,9 +32,9 @@ pub struct Image<'a> {
 }
 
 /// Whether the host lacks what the title's instructions need (the engine does nothing on an
-/// AVX processor).
+/// AVX2 processor; hosts with AVX but no AVX2, like Ivy Bridge, still need it).
 pub fn needed() -> bool {
-    !std::is_x86_feature_detected!("avx")
+    !std::is_x86_feature_detected!("avx2")
 }
 
 /// Before VODKA allocates anything: the address space above the title's preferred base that the
