@@ -697,21 +697,12 @@ impl Chunk {
     }
 }
 
-/// Whether `native` is committed executable memory.
-fn executable_committed(native: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
-        PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY};
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { VirtualQuery(native as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-        return false;
-    }
-    info.State == MEM_COMMIT && matches!(info.Protect, PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
-}
-
 /// Strict check for an address a translation may jump to or patch an entry with: it must fall
-/// inside a live chunk's allocated span (`rx..rx + used`) and be committed executable code, and
-/// the title's arenas are all at or above `ARENA_FLOOR` (never below `GAME_BASE`). Tests that
-/// map fake images at low addresses keep their arena's own range only.
+/// inside a live chunk's allocated span (`rx..rx + used`) and the title's arenas are all at or
+/// above `ARENA_FLOOR` (never below `GAME_BASE`). Every arena is a committed executable view
+/// mapped for the whole chunk, so no `VirtualQuery` is needed (this runs on every linked exit
+/// and must stay cheap). Tests that map fake images at low addresses keep their arena's own
+/// range only.
 fn translation_target_ok(native: usize) -> bool {
     let Ok(arenas) = ARENAS.read() else { return false };
     let Some(arena) = arenas.iter().find(|a| a.used > 0 && native >= a.rx && native < a.rx.saturating_add(a.used)) else {
@@ -730,7 +721,7 @@ fn translation_target_ok(native: usize) -> bool {
     if image >= GAME_BASE && native < ARENA_FLOOR {
         return false;
     }
-    executable_committed(native)
+    true
 }
 
 #[cfg(test)]
@@ -776,23 +767,11 @@ fn reset_translation(g: usize) {
     }
 }
 
-/// Snapshot of `functions()` without entries pointing outside the live arenas (those are removed
-/// from the map too).
+/// Snapshot of `functions()`. Targets are validated where they are used (and every insertion
+/// already requires a live arena); scanning the whole map here on every translated function was
+/// quadratic and stalled preload for minutes.
 fn valid_functions() -> Option<HashMap<usize, usize>> {
-    let mut known = functions().read().ok()?.clone();
-    if known.values().all(|&n| translation_target_ok(n)) {
-        return Some(known);
-    }
-    let bad: Vec<usize> = known.iter().filter_map(|(&g, &n)| (!translation_target_ok(n)).then_some(g)).collect();
-    if let Ok(mut f) = functions().write() {
-        for &g in &bad {
-            if f.get(&g).is_some_and(|&n| !translation_target_ok(n)) {
-                f.remove(&g);
-            }
-        }
-    }
-    known.retain(|_, &mut n| translation_target_ok(n));
-    Some(known)
+    functions().read().ok().map(|f| f.clone())
 }
 
 #[link(name = "ntdll")]
@@ -3108,39 +3087,54 @@ fn entries_aimed_into_with_anchors(code: &[u8], base: usize, entries: &[usize], 
     anchors.dedup();
     // Whether `at`, outside a decoded row, is an instruction start by linear decode from the
     // nearest anchor at or below it: Some(true) start, Some(false) inside an instruction, None
-    // no anchor/no clean decode (caller keeps the raw pattern).
-    let gap_start = |at: usize| -> Option<bool> {
+    // no anchor/no clean decode (caller keeps the raw pattern). Queries arrive in increasing
+    // order, so decoding resumes from the last instruction instead of restarting at the anchor
+    // for every byte (that quadratic re-decode made preload crawl).
+    let mut gap = (usize::MAX, 0usize, false, 0usize);
+    let mut gap_decoder = Decoder::with_ip(64, code, base as u64, DecoderOptions::NONE);
+    let mut gap_start = |at: usize| -> Option<bool> {
         let i = anchors.partition_point(|&a| a <= at);
-        let anchor = *anchors.get(i.checked_sub(1)?)?;
+        let idx = i.checked_sub(1)?;
+        let anchor = anchors[idx];
         if at - anchor > 0x10000 {
             return None;
         }
-        // include enough bytes past `at` to decode an instruction that starts before it
-        let stop = (at - base + 15).min(code.len());
-        let mut d = Decoder::with_ip(64, &code[anchor - base..stop], anchor as u64, DecoderOptions::NONE);
-        let mut ip = anchor;
+        if gap.0 != idx || gap.1 > at {
+            gap = (idx, anchor, false, 0);
+            gap_decoder.set_position(anchor - base).ok()?;
+            gap_decoder.set_ip(anchor as u64);
+        }
+        if gap.2 {
+            return if at >= gap.3 { None } else { Some(false) };
+        }
         loop {
-            if ip == at {
+            if gap.1 == at {
                 return Some(true);
             }
-            if ip > at || !d.can_decode() {
+            if gap.1 > at {
+                return Some(false);
+            }
+            if !gap_decoder.can_decode() {
+                gap.2 = true;
+                gap.3 = gap.1;
                 return None;
             }
-            let ins = d.decode();
+            let ins = gap_decoder.decode();
             if ins.is_invalid() {
+                gap.2 = true;
+                gap.3 = gap.1;
                 return None;
             }
             let next = ins.next_ip() as usize;
-            if next <= ip {
+            if next <= gap.1 {
+                gap.2 = true;
+                gap.3 = gap.1;
                 return None;
             }
-            if next > at {
-                return Some(false);
-            }
-            ip = next;
+            gap.1 = next;
         }
     };
-    let raw8 = |at: usize| {
+    let mut raw8 = |at: usize| {
         if undecodable.iter().any(|r| r.0 <= at && at < r.1) {
             return true;
         }
