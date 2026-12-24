@@ -16,6 +16,13 @@ const LEAF_LEN: usize = 17;
 const ENTRY_JUMP_LEN: usize = 5;
 
 fn entry_jump(start: usize, destination: usize) -> Result<[u8; ENTRY_JUMP_LEN], String> {
+    let (start, destination) = (
+        crate::westmere_block::normalize_guest_addr(start),
+        crate::westmere_block::normalize_guest_addr(destination),
+    );
+    if crate::westmere_block::entry_jump_forbidden(start) {
+        return Err("entry jump is forbidden at this guest address".into());
+    }
     let displacement = i32::try_from(destination as i128 - (start as i128 + ENTRY_JUMP_LEN as i128))
         .map_err(|_| "published translation is outside entry jump reach")?;
     let mut jump = [0xe9, 0, 0, 0, 0];
@@ -89,6 +96,9 @@ impl GuestRedirect<'_> {
     /// publication or callbacks. No register or flag is consumed by the jump.
     pub(crate) fn patch(&self, image: &mut [u8], earlier: &[GuestRedirect<'_>]) -> Result<(), String> {
         let base = image.as_ptr() as usize;
+        if crate::westmere_block::entry_jump_forbidden(base + self.rva) {
+            return Err("guest redirect entry jump is forbidden at this address".into());
+        }
         let entry = self.publish(image, earlier)?;
         let jump = entry_jump(base + self.rva, entry)?;
         image[self.rva..self.rva + ENTRY_JUMP_LEN].copy_from_slice(&jump);
@@ -105,13 +115,15 @@ impl GuestRedirect<'_> {
             return Err("guest bytes do not match the admitted block".into());
         }
         let pc_map = self.pc_map.iter().map(|row| GuestPc {
-            guest_address: base + self.rva + row.guest_address,
+            guest_address: crate::westmere_block::normalize_guest_addr(base + self.rva + row.guest_address),
             ..*row
         }).collect();
         let mut callees = Vec::new();
         let mut fixups = Vec::with_capacity(self.rel32_rvas.len());
         for fix in self.rel32_rvas {
-            let mut target = base.checked_add(fix.original_target).ok_or("guest relocation overflow")?;
+            let mut target = crate::westmere_block::normalize_guest_addr(
+                base.checked_add(fix.original_target).ok_or("guest relocation overflow")?
+            );
             let is_call = fix.link_call && fix.offset.checked_add(4) == Some(fix.next_ip)
                 && fix.offset.checked_sub(1).and_then(|at| self.native.get(at)) == Some(&0xe8);
             if is_call {
@@ -153,6 +165,12 @@ fn install_direct_calls(image: &mut [u8], callsites: &[(usize, usize)],
 }
 
 fn direct_call_replacement(call: &[u8], resume: usize, target_rva: usize, native_resume: usize, native: usize) -> Result<[u8; 4], String> {
+    let (resume, target_rva, native_resume, native) = (
+        crate::westmere_block::normalize_guest_addr(resume),
+        crate::westmere_block::normalize_guest_addr(target_rva),
+        crate::westmere_block::normalize_guest_addr(native_resume),
+        crate::westmere_block::normalize_guest_addr(native),
+    );
     let displacement = i32::from_le_bytes(call[1..].try_into().unwrap());
     if call[0] != 0xe8 || resume.checked_add_signed(displacement as isize) != Some(target_rva) {
         return Err("original rel32 CALL does not match the admitted target".into());
@@ -2374,11 +2392,16 @@ fn install_arena_redirects(mapped: &mut [u8], sources: &[(usize, &[u8])], functi
     let arena = unsafe { NativeArena::publish(functions, base..end) }.map_err(|e| e.to_string())?;
     let jumps = sources.iter().map(|&(rva, _)| {
         let start = base + rva;
+        if crate::westmere_block::entry_jump_forbidden(start) {
+            return Ok(None);
+        }
         let target = arena.entry(start).ok_or("archive entry missing after publication")?;
-        entry_jump(start, target as usize)
+        entry_jump(start, target as usize).map(Some)
     }).collect::<Result<Vec<_>, String>>()?;
     for (&(rva, _), jump) in sources.iter().zip(jumps) {
-        mapped[rva..rva + ENTRY_JUMP_LEN].copy_from_slice(&jump);
+        if let Some(jump) = jump {
+            mapped[rva..rva + ENTRY_JUMP_LEN].copy_from_slice(&jump);
+        }
     }
     Ok(arena)
 }
@@ -2780,6 +2803,10 @@ fn install_bmi_review(pe: &Pe<'_>, name: &str, mapped: &mut [u8], review: &Path)
     for row in rows {
         let rva = row["rva"].as_str().and_then(|value| value.strip_prefix("0x"))
             .and_then(|value| usize::from_str_radix(value, 16).ok()).ok_or("invalid BMI stub RVA")?;
+        if crate::westmere_block::entry_jump_forbidden(mapped.as_ptr() as usize + rva) {
+            skipped[0] += 1;
+            continue;
+        }
         let bytes = row["bytes"].as_str().filter(|value| value.len() % 2 == 0 && value.len() <= 30)
             .and_then(|value| (0..value.len()).step_by(2).map(|i| u8::from_str_radix(&value[i..i + 2], 16).ok()).collect::<Option<Vec<u8>>>())
             .ok_or("invalid BMI stub bytes")?;
@@ -3326,6 +3353,10 @@ fn install_hot_region_review(pe: &Pe<'_>, name: &str, mapped: &mut [u8], review:
         if end <= start + 4 || end - start > 4096 {
             return Err("invalid hot region bounds".into());
         }
+        if crate::westmere_block::entry_jump_forbidden(image + start) {
+            *skipped.entry("forbidden entry".to_string()).or_default() += 1;
+            continue;
+        }
         if yields_to_entry(&entries, start, end, |rva| {
             mapped.get(rva..rva + 16).is_some_and(|code| crate::westmere_block::entry_patchable_at_load(code, code.as_ptr() as usize))
         }) {
@@ -3446,6 +3477,10 @@ fn install_hot_region_review(pe: &Pe<'_>, name: &str, mapped: &mut [u8], review:
             bad
         }) {
             skip("entries");
+            continue;
+        }
+        if entries.iter().any(|&at| crate::westmere_block::entry_jump_forbidden(image + at)) {
+            skip("forbidden entry");
             continue;
         }
         // A region that starts inside the guest prologue, where only XMM saves remain

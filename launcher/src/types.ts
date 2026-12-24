@@ -46,7 +46,7 @@ export interface LaunchOptions {
   auraAutoDetail: boolean
   auraKeepSmall: boolean
   ultimateEdition: boolean
-  viceCityPack: boolean
+  scarlettTitlePack: boolean
   dlssPreset: string
   dlssInt8: string
   rt: string

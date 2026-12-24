@@ -340,6 +340,7 @@ pub fn enter(rip: usize, rsp: usize) -> Option<usize> {
     if !enabled() {
         return None;
     }
+    let rip = normalize_guest_addr(rip);
     if SHOWN.try_with(|s| s.replace(0)).ok() == Some(rip) {
         if functions_mode() {
             trap_stats(TRAP_SHOWN, rip);
@@ -451,6 +452,7 @@ fn classify(ins: &iced_x86::Instruction, code: &[u8], leaf: bool, info: &mut ice
 
 /// The guest function `rip` is in: (image base, its entry relative to the image) or a leaf.
 fn function_at(rip: usize) -> Option<(usize, Option<[u32; 3]>)> {
+    let rip = normalize_guest_addr(rip);
     use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
     let base = crate::modules::image_base_for_addr(rip)?;
     let mut image = 0u64;
@@ -509,7 +511,7 @@ fn plan(rip: usize, code: &[u8], leaf: bool, limit: usize) -> Option<(Vec<(Liste
         }
         let bad = listed.iter().zip(&starts).position(|((kind, _), &start)| {
             *kind == Listed::Branch && region::decode_branch(&code[start - rip..], start)
-                .is_some_and(|(_, target, _)| rip <= target && target < end && !starts.contains(&target))
+                .is_some_and(|(_, target, _)| { let target = normalize_guest_addr(target); rip <= target && target < end && !starts.contains(&target) })
         });
         match bad {
             Some(0) => return None,
@@ -520,6 +522,7 @@ fn plan(rip: usize, code: &[u8], leaf: bool, limit: usize) -> Option<(Vec<(Liste
 }
 
 fn translate(chunks: &mut Vec<Chunk>, rip: usize) -> Option<usize> {
+    let rip = normalize_guest_addr(rip);
     let remaining = crate::modules::image_bytes_remaining(rip)?;
     let (image, entry) = function_at(rip)?;
     let limit = match entry {
@@ -741,6 +744,7 @@ fn unregister_test_arena(rx: usize) {
 /// Drops a cached translation whose native address no longer belongs to a live arena, so the
 /// next trap rebuilds it instead of jumping to stale/uncommitted memory.
 fn reset_translation(g: usize) {
+    let g = normalize_guest_addr(g);
     static DROPPED: AtomicUsize = AtomicUsize::new(0);
     let mut dropped = false;
     if let Some(cache) = CACHE.get() {
@@ -908,10 +912,11 @@ enum Mode {
 /// be inside an instruction), and every RSP write but `ret` and every call is an exit, so the
 /// translation, which is registered without unwind data, is a leaf wherever the guest is.
 fn plan_code(source: &[u8], begin: usize, end: usize, prolog: usize, seeds: &[usize], mode: Mode) -> Result<FPlan, String> {
+    let (begin, end) = (normalize_guest_addr(begin), normalize_guest_addr(end));
     let leaf = mode == Mode::Leaf;
     use iced_x86::{Decoder, DecoderOptions, FlowControl, InstructionInfoFactory, Mnemonic as M, OpAccess, Register};
     let mut items: std::collections::BTreeMap<usize, FItem> = std::collections::BTreeMap::new();
-    let mut work: Vec<usize> = seeds.iter().copied().filter(|&s| begin <= s && s < end).collect();
+    let mut work: Vec<usize> = seeds.iter().map(|&s| normalize_guest_addr(s)).filter(|&s| begin <= s && s < end).collect();
     if mode == Mode::Function {
         work.push(begin);
     }
@@ -976,9 +981,9 @@ fn plan_code(source: &[u8], begin: usize, end: usize, prolog: usize, seeds: &[us
         } else if let Some((op, wide, src)) = movbe_store(&ins, bytes) {
             F::MovbeStore { op, wide, src }
         } else if let Some((cond, target, _)) = region::decode_branch(bytes, at).filter(|d| d.2 == len) {
-            F::Jump { cond, target }
+            F::Jump { cond, target: normalize_guest_addr(target) }
         } else if bytes[0] == 0xe8 && len == 5 {
-            F::Call { target: ins.near_branch_target() as usize }
+            F::Call { target: normalize_guest_addr(ins.near_branch_target() as usize) }
         } else if bytes == [0x0f, 0x01, 0xfa] || bytes == [0x0f, 0x01, 0xfb] {
             F::Wait { pause: bytes[2] == 0xfb }
         } else if let Some(modrm) = (ins.code() == iced_x86::Code::Jmp_rm64 && indirect_cache()).then(|| jmp_modrm(bytes)).flatten() {
@@ -1028,6 +1033,9 @@ fn plan_code(source: &[u8], begin: usize, end: usize, prolog: usize, seeds: &[us
     // target it was translated from). Fragments are never patched.
     let entry = match mode { Mode::Function => Some(begin), Mode::Leaf => seeds.first().copied(), Mode::Fragment => None };
     let patchable = entry.is_some_and(|entry| {
+        if entry_jump_forbidden(entry) {
+            return false;
+        }
         let first = items.partition_point(|it| it.guest < entry);
         let head: Vec<&FItem> = items[first..].iter().take_while(|it| it.guest < entry + 5).collect();
         head.first().is_some_and(|it| it.guest == entry)
@@ -1057,7 +1065,7 @@ fn plan_code(source: &[u8], begin: usize, end: usize, prolog: usize, seeds: &[us
             })
             && !matches!(head.first().map(|i| i.kind), Some(F::Jump { cond: None, .. }))
     });
-    let entries = seeds.iter().copied().chain((mode == Mode::Function).then_some(begin)).collect();
+    let entries = seeds.iter().map(|&s| normalize_guest_addr(s)).chain((mode == Mode::Function).then_some(begin)).collect();
     Ok(FPlan { begin, items, patchable, entries })
 }
 
@@ -1083,7 +1091,51 @@ struct FStub {
     exits: Vec<(usize, usize, bool)>,
 }
 
+/// Guest addresses of the title's alias copy (`larp-image-*.dll`) are `+0x30000000` above the
+/// main image; every address the translator looks up or encodes is normalized to the main image.
+const ALIAS_LO: usize = 0x1_1000_0000;
+const ALIAS_HI: usize = 0x1_1b06_d000;
+const ALIAS_DELTA: usize = 0x3000_0000;
+
+#[inline]
+pub(crate) fn normalize_guest_addr(addr: usize) -> usize {
+    if (ALIAS_LO..ALIAS_HI).contains(&addr) { addr + ALIAS_DELTA } else { addr }
+}
+
+/// A computed/indirect pointer that lost `ALIAS_DELTA` lands in the translation arena's address
+/// window shifted down by `ALIAS_DELTA`: `(ARENA_FLOOR - ALIAS_DELTA)..(0x1_7000_0000 - ALIAS_DELTA)`.
+/// Restore it only when the restored address is a live translation target.
+#[inline]
+fn normalize_translation_pointer(addr: usize) -> usize {
+    let addr = normalize_guest_addr(addr);
+    if (ARENA_FLOOR - ALIAS_DELTA..0x1_7000_0000 - ALIAS_DELTA).contains(&addr) {
+        let restored = addr + ALIAS_DELTA;
+        if translation_target_ok(restored) {
+            return restored;
+        }
+    }
+    addr
+}
+
+/// RVAs that must never be patched at their entry.
+const FORBIDDEN_ENTRY_RVAS: [u32; 2] = [0x238c_4e0, 0x3896_e0];
+/// Functions whose entry cannot be patched (a branch aims into its first five bytes, or the
+/// entry is forbidden) but whose direct call sites may be relinked to the cached translation.
+const CALLER_RELINK_RVAS: [u32; 7] = [0x2670_8ea, 0x52f_2762, 0x5017_a89, 0x40ad_9b4, 0x4f42_7de, 0x3896_e0, 0x238c_4e0];
+
+pub(crate) fn entry_jump_forbidden(addr: usize) -> bool {
+    let a = normalize_guest_addr(addr);
+    a.checked_sub(GAME_BASE).and_then(|rva| u32::try_from(rva).ok()).is_some_and(|rva| FORBIDDEN_ENTRY_RVAS.contains(&rva))
+}
+
+pub(crate) fn caller_relink_allowed(addr: usize) -> bool {
+    let a = normalize_guest_addr(addr);
+    a.checked_sub(GAME_BASE).and_then(|rva| u32::try_from(rva).ok())
+        .is_some_and(|rva| CALLER_RELINK_RVAS.contains(&rva))
+}
+
 fn frel32(from_end: usize, to: usize) -> Option<[u8; 4]> {
+    let (from_end, to) = (normalize_guest_addr(from_end), normalize_guest_addr(to));
     i32::try_from(to as i128 - from_end as i128).ok().map(i32::to_le_bytes)
 }
 
@@ -1763,6 +1815,7 @@ static PATCHED_ORIGINALS: RwLock<std::collections::BTreeMap<usize, Box<[u8]>>> =
 /// translations lower that instruction themselves (BMI, register-form LZCNT/TZCNT); others stay
 /// as patched (their trap or stub runs them).
 pub(crate) fn record_patched_original(at: usize, original: &[u8]) {
+    let at = normalize_guest_addr(at);
     let lowered = bmi::decode(original).is_some_and(|b| b.len == original.len())
         || region::decode_bitcount(original).is_some_and(|d| d.4 == original.len() && d.2 != 4);
     if lowered {
@@ -1782,6 +1835,7 @@ static ROUTED_SITES: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
 /// A direct call at `site` (guest bytes `original`, `call target`) the loader rewrote to call
 /// `entry`.
 pub(crate) fn record_routed_call(site: usize, original: [u8; 5], target: usize, entry: usize) {
+    let (site, target) = (normalize_guest_addr(site), normalize_guest_addr(target));
     if let Ok(mut map) = PATCHED_ORIGINALS.write() {
         map.insert(site, Box::new(original));
     }
@@ -1795,10 +1849,15 @@ pub(crate) fn record_routed_call(site: usize, original: [u8; 5], target: usize, 
 
 /// Where a translated direct call to guest `target` goes when the callee has no translation.
 fn call_fallback(target: usize) -> usize {
+    let target = normalize_guest_addr(target);
+    if entry_jump_forbidden(target) {
+        return target;
+    }
     ROUTED_CALLS.read().ok().and_then(|r| r.as_ref().and_then(|r| r.get(&target).copied())).unwrap_or(target)
 }
 
 pub(crate) fn guest_source(begin: usize, end: usize) -> Vec<u8> {
+    let (begin, end) = (normalize_guest_addr(begin), normalize_guest_addr(end));
     let mut out = unsafe { std::slice::from_raw_parts(begin as *const u8, end - begin) }.to_vec();
     // entries this engine patched with `jmp translation`: the guest's bytes there
     if let Ok(map) = ENTRY_ORIGINALS.read() {
@@ -1879,6 +1938,7 @@ static DETOURS_RETARGETED: AtomicUsize = AtomicUsize::new(0);
 /// store inside a cache line (atomic): a thread taking the jump meanwhile goes either way. Only
 /// while the target is still `begin + len`.
 fn retarget_detour(begin: usize) {
+    let begin = normalize_guest_addr(begin);
     let Some((len, field)) = DETOURED.read().ok().and_then(|m| m.get(&begin).copied()) else { return };
     let Some(native) = translated_at(begin + len) else { return };
     if field / 64 != (field + 7) / 64 || unsafe { std::ptr::read_unaligned(field as *const u64) } as usize != begin + len {
@@ -1899,17 +1959,19 @@ fn retarget_detour(begin: usize) {
 
 /// Whether guest `g` lies in the displaced bytes of a detoured function (`DETOURED`).
 fn detoured(g: usize) -> bool {
+    let g = normalize_guest_addr(g);
     DETOURED.read().ok().is_some_and(|m| m.range(..=g).next_back().is_some_and(|(&b, &(n, _))| g < b + n))
 }
 
 /// The guest's first bytes of the function at `begin` if the host layer detoured it, read from
 /// its relay page (and recorded in `DETOURED`).
 fn detour_original(begin: usize) -> Option<Vec<u8>> {
+    let begin = normalize_guest_addr(begin);
     let entry = unsafe { std::ptr::read_unaligned(begin as *const [u8; DETOUR_MOST]) };
     if entry[0] != 0xe9 {
         return None;
     }
-    let relay = (begin + 5).wrapping_add_signed(i32::from_le_bytes(entry[1..5].try_into().ok()?) as isize);
+    let relay = normalize_guest_addr((begin + 5).wrapping_add_signed(i32::from_le_bytes(entry[1..5].try_into().ok()?) as isize));
     if !crate::compat::gpu::shader::readable(relay, DETOUR_SLOT) {
         return None;
     }
@@ -1935,15 +1997,16 @@ const FAR_JUMP: [u8; 6] = [0xff, 0x25, 0, 0, 0, 0];
 /// same lengths, memory targets and branch targets, or None.
 fn detour_displaced(begin: usize, entry: &[u8], relay: usize, at_relay: &[u8]) -> Option<Vec<u8>> {
     use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    let begin = normalize_guest_addr(begin);
     if entry.len() < DETOUR_MOST || at_relay.len() < DETOUR_SLOT || entry[0] != 0xe9 || at_relay[..6] != FAR_JUMP {
         return None;
     }
-    if (begin + 5).wrapping_add_signed(i32::from_le_bytes(entry[1..5].try_into().ok()?) as isize) != relay {
+    if normalize_guest_addr((begin + 5).wrapping_add_signed(i32::from_le_bytes(entry[1..5].try_into().ok()?) as isize)) != relay {
         return None;
     }
     let copy = relay + 14;
     let back = |n: usize| at_relay[14 + n..20 + n] == FAR_JUMP
-        && u64::from_le_bytes(at_relay[20 + n..28 + n].try_into().unwrap()) as usize == begin + n;
+        && normalize_guest_addr(u64::from_le_bytes(at_relay[20 + n..28 + n].try_into().unwrap()) as usize) == begin + n;
     let len = (5..=DETOUR_MOST).find(|&n| back(n) && entry[5..n].iter().all(|&b| b == 0xcc))?;
     let copied = &at_relay[14..14 + len];
     let mut out = copied.to_vec();
@@ -1956,6 +2019,7 @@ fn detour_displaced(begin: usize, entry: &[u8], relay: usize, at_relay: &[u8]) -
             return None;
         }
         let aim = |target: usize, field: usize, next: usize, out: &mut Vec<u8>| -> Option<()> {
+            let (target, next) = (normalize_guest_addr(target), normalize_guest_addr(next));
             let rel = i32::try_from(target as i64 - next as i64).ok()?;
             out[field..field + 4].copy_from_slice(&rel.to_le_bytes());
             Some(())
@@ -1979,8 +2043,8 @@ fn detour_displaced(begin: usize, entry: &[u8], relay: usize, at_relay: &[u8]) -
     while a.can_decode() {
         let (x, y) = (a.decode(), b.decode());
         if x.len() != y.len() || x.code() != y.code() || x.is_invalid() || y.is_invalid()
-            || (x.is_ip_rel_memory_operand() && x.ip_rel_memory_address() != y.ip_rel_memory_address())
-            || (x.flow_control() == FlowControl::Call && x.near_branch_target() != y.near_branch_target())
+            || (x.is_ip_rel_memory_operand() && normalize_guest_addr(x.ip_rel_memory_address() as usize) != normalize_guest_addr(y.ip_rel_memory_address() as usize))
+            || (x.flow_control() == FlowControl::Call && normalize_guest_addr(x.near_branch_target() as usize) != normalize_guest_addr(y.near_branch_target() as usize))
         {
             return None;
         }
@@ -1991,6 +2055,7 @@ fn detour_displaced(begin: usize, entry: &[u8], relay: usize, at_relay: &[u8]) -
 /// Translate the guest function `entry` (begin, end, unwind RVAs of `image`); `seeds`: more
 /// instruction starts (the trapping one). Some(entry patchable), or None when refused.
 fn translate_function(chunks: &mut Vec<Chunk>, image: usize, entry: [u32; 3], seeds: &[usize]) -> Option<bool> {
+    let image = normalize_guest_addr(image);
     let [b, e, unwind] = entry;
     let (begin, end) = (image + b as usize, image + e as usize);
     let new_seeds = seeds;
@@ -2056,8 +2121,14 @@ fn translate_function(chunks: &mut Vec<Chunk>, image: usize, entry: [u32; 3], se
         let known = valid_functions()?;
         // `XCL_WESTMERE_FUNCTION_NOCHAIN=1` (diagnosis): calls go to the guest function.
         let chain = !std::env::var("XCL_WESTMERE_FUNCTION_NOCHAIN").is_ok_and(|v| v == "1");
-        let call_target = |g: usize| if chain { known.get(&g).copied().unwrap_or(g) } else { g };
-        let exit_target = |g: usize| if exit_links() { translated_at(g) } else { None };
+        let call_target = |g: usize| {
+            let g = normalize_guest_addr(g);
+            if chain && (!entry_jump_forbidden(g) || caller_relink_allowed(g)) { known.get(&g).copied().unwrap_or(g) } else { g }
+        };
+        let exit_target = |g: usize| {
+            let g = normalize_guest_addr(g);
+            if exit_links() && (!entry_jump_forbidden(g) || caller_relink_allowed(g)) { translated_at(g) } else { None }
+        };
         let Some(stub) = emit_linked(&source, &plan, at, env.as_ref(), &call_target, &exit_target) else { return refuse("emit failed".into()) };
         let Some(info) = remap_unwind_info(&guest_info, &|o| stub.offsets.get(&(begin + o)).copied()) else {
             return refuse("prologue offsets past 255".into());
@@ -2125,6 +2196,7 @@ fn exit_links() -> bool {
 /// The translation entry for guest `g` (an exact-state point), if one is published and its
 /// native address still lies in a live executable arena. A stale mapping is dropped.
 fn translated_at(g: usize) -> Option<usize> {
+    let g = normalize_guest_addr(g);
     let native = CACHE.get()?.read().ok()?.get(&g).copied().flatten()?;
     if translation_target_ok(native) {
         return Some(native);
@@ -2144,6 +2216,7 @@ thread_local! {
 fn drain_leaf_queue(chunks: &mut Vec<Chunk>) {
     for _ in 0..64 {
         let Some((target, call)) = LEAF_QUEUE.try_with(|q| q.borrow_mut().pop()).ok().flatten() else { return };
+        let target = normalize_guest_addr(target);
         if translated_at(target).is_some() {
             continue;
         }
@@ -2212,6 +2285,10 @@ unsafe fn link_exits(chunk: &Chunk, at: usize, exits: &[(usize, usize, bool)], e
     let Ok(mut pending) = PENDING_LINKS.lock() else { return };
     let pending = pending.get_or_insert_with(HashMap::new);
     for &(offset, target, call) in exits {
+        let target = normalize_guest_addr(target);
+        if entry_jump_forbidden(target) && !caller_relink_allowed(target) {
+            continue;
+        }
         let field = at + offset;
         // One atomic store, and inside one 16-byte instruction-fetch block: a field across a
         // block boundary can be fetched half before and half after the store by a thread running
@@ -2234,6 +2311,10 @@ unsafe fn link_exits(chunk: &Chunk, at: usize, exits: &[(usize, usize, bool)], e
         }
     }
     for g in entries {
+        let g = normalize_guest_addr(g);
+        if entry_jump_forbidden(g) && !caller_relink_allowed(g) {
+            continue;
+        }
         if let Some(waiting) = pending.remove(&g) {
             match translated_at(g) {
                 Some(native) => for (field, rw) in waiting { relink(field, rw, native) },
@@ -2312,7 +2393,7 @@ pub(crate) unsafe fn indirect_miss(ctx: &mut windows_sys::Win32::System::Diagnos
         return false;
     }
     let slot = (ctx.Rsp as usize + 24) as *mut usize;
-    let target = *slot;
+    let target = normalize_translation_pointer(*slot);
     let native = resolve_indirect(target);
     *slot = native;
     {
@@ -2335,6 +2416,7 @@ pub(crate) unsafe fn indirect_miss(ctx: &mut windows_sys::Win32::System::Diagnos
 /// The translation to continue in at guest `target` (translating its function the first time),
 /// or `target` itself.
 fn resolve_indirect(target: usize) -> usize {
+    let target = normalize_translation_pointer(target);
     let cached = CACHE.get().and_then(|c| c.read().ok().and_then(|c| c.get(&target).copied()));
     if let Some(Some(native)) = cached {
         // A cached translation must still lie in a live chunk arena. A guest target maps to
@@ -2417,6 +2499,7 @@ fn translate_leaf(chunks: &mut Vec<Chunk>, image: usize, rip: usize) -> Option<b
 /// (a call or jump target, not a trap) is translated. Pending jump and call targets in the range
 /// are seeds too.
 fn translate_leaf_from(chunks: &mut Vec<Chunk>, image: usize, rip: usize, need_trap: bool) -> Option<bool> {
+    let (image, rip) = (normalize_guest_addr(image), normalize_guest_addr(rip));
     if !TRIED.get_or_init(Default::default).lock().ok()?.insert(rip) {
         return None;
     }
@@ -2452,6 +2535,7 @@ fn translate_leaf_from(chunks: &mut Vec<Chunk>, image: usize, rip: usize, need_t
 #[allow(clippy::too_many_arguments)]
 fn translate_piece(chunks: &mut Vec<Chunk>, image: usize, begin: usize, end: usize, source: &[u8], prolog: usize, seeds: &[usize],
     mode: Mode, info: Option<&[u8]>, reach: usize) -> Option<bool> {
+    let (image, begin, end, reach) = (normalize_guest_addr(image), normalize_guest_addr(begin), normalize_guest_addr(end), normalize_guest_addr(reach));
     let plan = plan_code(source, begin, end, prolog, seeds, mode).ok()?;
     if !plan.items.iter().any(|it| it.guest == reach) {
         return None;
@@ -2465,8 +2549,14 @@ fn translate_piece(chunks: &mut Vec<Chunk>, image: usize, begin: usize, end: usi
         let chunk = chunks.iter_mut().rev().find(|c| c.image == image)?;
         let at = chunk.rx + chunk.used.next_multiple_of(16);
         let known = valid_functions()?;
-        let call_target = |g: usize| known.get(&g).copied().unwrap_or(g);
-        let exit_target = |g: usize| if exit_links() { translated_at(g) } else { None };
+        let call_target = |g: usize| {
+            let g = normalize_guest_addr(g);
+            if entry_jump_forbidden(g) && !caller_relink_allowed(g) { g } else { known.get(&g).copied().unwrap_or(g) }
+        };
+        let exit_target = |g: usize| {
+            let g = normalize_guest_addr(g);
+            if exit_links() && (!entry_jump_forbidden(g) || caller_relink_allowed(g)) { translated_at(g) } else { None }
+        };
         let stub = emit_linked(source, &plan, at, env.as_ref(), &call_target, &exit_target)?;
         let info = info.unwrap_or(&[]);
         let info_at = (at + stub.code.len()).next_multiple_of(4);
@@ -2525,6 +2615,7 @@ static LISTED: OnceLock<(usize, std::collections::BTreeSet<u32>)> = OnceLock::ne
 /// instruction itself when it is at least 5 bytes long (the entry jump then lies within that one
 /// instruction: no branch aims there and no return address points there).
 fn enter_function_from(rip: usize, rsp: usize) -> Option<usize> {
+    let rip = normalize_guest_addr(rip);
     let hit = enter_function(rip).filter(|&native| translation_target_ok(native));
     if hit.is_none() && CACHE.get().and_then(|c| c.read().ok()?.get(&rip).copied().flatten()).is_some() {
         // Invalid target that slipped into the cache: reset it; the next trap rebuilds.
@@ -2628,7 +2719,7 @@ fn inert(v: &vex::Vex, it: &FItem) -> bool {
         vex::Rm::Reg(_) => clean(v),
         vex::Rm::Mem(m) => {
             let safe = if m.rip {
-                let target = (it.guest + it.len).wrapping_add_signed(m.disp as isize);
+                let target = normalize_guest_addr((it.guest + it.len).wrapping_add_signed(m.disp as isize));
                 let width = if v.l { 32 } else { 16 };
                 vex::reads_memory_only(v) && (!vex::needs_alignment(v) || target % width == 0) && readonly_mapped(target, width)
             } else {
@@ -2767,7 +2858,9 @@ unsafe fn called_entry(rip: usize, rsp: usize, begin: usize) -> Option<usize> {
     }
     for k in 0..4 {
         let r = std::ptr::read_volatile((rsp + 8 * k) as *const usize);
+        let r = normalize_guest_addr(r);
         let Some(call) = r.checked_sub(5) else { continue };
+        let call = normalize_guest_addr(call);
         if crate::modules::image_bytes_remaining(call).is_none_or(|n| n < 5) {
             continue;
         }
@@ -2775,7 +2868,7 @@ unsafe fn called_entry(rip: usize, rsp: usize, begin: usize) -> Option<usize> {
         if bytes[0] != 0xe8 {
             continue;
         }
-        let t = r.wrapping_add_signed(i32::from_le_bytes(bytes[1..5].try_into().ok()?) as isize);
+        let t = normalize_guest_addr(r.wrapping_add_signed(i32::from_le_bytes(bytes[1..5].try_into().ok()?) as isize));
         if t < begin || t > rip || rip - t > 0x400 {
             continue;
         }
@@ -2828,6 +2921,7 @@ fn padded_entry(rip: usize, begin: usize) -> Option<usize> {
 
 /// The translation to continue in for the illegal instruction at guest `rip` (functions mode).
 fn enter_function(rip: usize) -> Option<usize> {
+    let rip = normalize_translation_pointer(rip);
     #[cfg(test)]
     TEST_ENTERED_AT.with(|v| v.borrow_mut().push(rip));
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
@@ -2899,6 +2993,8 @@ unsafe fn patch_entries_stopped(writes: &[(usize, [u8; 5])], aimed: &std::collec
     for &(begin, bytes) in writes {
         if aimed.contains(&begin) {
             aimed_skipped += 1;
+        } else if bytes[0] == 0xe9 && entry_jump_forbidden(begin) {
+            invalid += 1;
         } else if near_branch_target_ok(begin, &bytes) {
             checked.push((begin, bytes));
         } else {
@@ -2995,6 +3091,7 @@ unsafe fn patch_entries_stopped(writes: &[(usize, [u8; 5])], aimed: &std::collec
 static ENTRY_ORIGINALS: RwLock<Option<HashMap<usize, ([u8; 5], [u8; 5])>>> = RwLock::new(None);
 
 fn remember_entry(begin: usize, original: [u8; 5], jump: [u8; 5]) {
+    let begin = normalize_guest_addr(begin);
     if let Ok(mut map) = ENTRY_ORIGINALS.write() {
         map.get_or_insert_with(HashMap::new).insert(begin, (original, jump));
     }
@@ -3005,6 +3102,7 @@ fn remember_entry(begin: usize, original: [u8; 5], jump: [u8; 5]) {
 /// #UD reported at a patched entry: an instruction a translation shows at its first point, or a
 /// trap taken before the jump landed). False, `out` untouched, otherwise.
 pub fn entry_original_code(rip: usize, out: &mut [u8]) -> bool {
+    let rip = normalize_guest_addr(rip);
     let recorded = ENTRY_ORIGINALS.read().ok().is_some_and(|m| m.as_ref().is_some_and(|m| (rip.saturating_sub(4)..=rip).any(|at| m.contains_key(&at))));
     if !recorded {
         return false;
@@ -3023,7 +3121,8 @@ fn near_branch_target(site: usize, bytes: &[u8; 5]) -> Option<usize> {
         return None;
     }
     let rel = i32::from_le_bytes(bytes[1..5].try_into().ok()?);
-    site.checked_add(5)?.checked_add_signed(rel as isize)
+    let target = normalize_guest_addr(site).checked_add(5)?.checked_add_signed(rel as isize)?;
+    Some(normalize_guest_addr(target))
 }
 
 /// A `jmp`/`call rel32` may only be installed when its encoded target decodes back to a live
@@ -3037,7 +3136,8 @@ fn near_branch_target_ok(site: usize, bytes: &[u8; 5]) -> bool {
 /// Encodes `jmp target` (or `call target`) at `site` only when `target` lies in a live chunk
 /// arena and the written displacement decodes back to exactly that target.
 fn encode_near_branch(site: usize, opcode: u8, target: usize) -> Option<[u8; 5]> {
-    if !matches!(opcode, 0xe8 | 0xe9) || !translation_target_ok(target) {
+    let (site, target) = (normalize_guest_addr(site), normalize_guest_addr(target));
+    if !matches!(opcode, 0xe8 | 0xe9) || !translation_target_ok(target) || (opcode == 0xe9 && entry_jump_forbidden(site)) {
         return None;
     }
     let next = site.checked_add(5)?;
@@ -3049,6 +3149,9 @@ fn encode_near_branch(site: usize, opcode: u8, target: usize) -> Option<[u8; 5]>
 unsafe fn patch_entry(begin: usize, native: usize) -> Option<()> {
     // Validate the target, encode, then decode the written rel32 back and require it to land
     // strictly inside the live chunk arena again.
+    if entry_jump_forbidden(begin) {
+        return None;
+    }
     let bytes = encode_near_branch(begin, 0xe9, native)?;
     let original = std::ptr::read_unaligned(begin as *const [u8; 5]);
     remember_entry(begin, original, bytes);
@@ -3102,7 +3205,7 @@ fn entries_aimed_into_with_anchors(code: &[u8], base: usize, entries: &[usize], 
                 if matches!(ins.flow_control(), FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch | FlowControl::Call)
                     && matches!(ins.op0_kind(), OpKind::NearBranch64)
                 {
-                    let target = ins.near_branch_target() as usize;
+                    let target = normalize_guest_addr(ins.near_branch_target() as usize);
                     let i = entries.partition_point(|&entry| entry <= target);
                     if let Some(&entry) = i.checked_sub(1).map(|i| &entries[i]) {
                         // an internal branch back to its own entry counts too; a call/jump from
@@ -3189,6 +3292,7 @@ fn entries_aimed_into_with_anchors(code: &[u8], base: usize, entries: &[usize], 
         gap_start(at).unwrap_or(true)
     };
     let mut check = |target: usize| {
+        let target = normalize_guest_addr(target);
         let i = entries.partition_point(|&entry| entry < target);
         if i > 0 && target - entries[i - 1] < 5 {
             hit.insert(entries[i - 1]);
@@ -3237,6 +3341,10 @@ fn read_list(base: usize) -> Vec<u32> {
 /// such an entry gives way (`westmere_dispatch`); one at any other keeps its stand-in.
 pub fn entry_patchable_at_load(code: &[u8], entry: usize) -> bool {
     use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    let entry = normalize_guest_addr(entry);
+    if entry_jump_forbidden(entry) {
+        return false;
+    }
     let mut decoder = Decoder::with_ip(64, code, entry as u64, DecoderOptions::NONE);
     let mut at = entry;
     while at < entry + 5 {
@@ -3320,7 +3428,15 @@ pub fn preload() {
         }
     }
     let _done = Done;
-    let rvas = read_list(main.base);
+    let mut rvas = read_list(main.base);
+    // Forbidden entries are never patched at their entry, but their bodies still need a
+    // translation for relinked callers; make sure their targets are preloaded too.
+    for &rva in &CALLER_RELINK_RVAS {
+        let at = main.base + rva as usize;
+        if caller_relink_allowed(at) && !rvas.contains(&rva) {
+            rvas.push(rva);
+        }
+    }
     let _ = LISTED.set((main.base, rvas.iter().copied().collect()));
     let started = std::time::Instant::now();
     let mut patchable = Vec::new();
@@ -3367,6 +3483,12 @@ pub fn preload() {
     let mut aimed = std::collections::HashSet::new();
     let rows: Vec<(usize, usize)> = pdata(main.base).map_or(Vec::new(), |t| t.iter().map(|r| (main.base + r[0] as usize, main.base + r[1] as usize)).collect());
     let listed_anchors: Vec<usize> = rvas.iter().map(|r| main.base + *r as usize).collect();
+    // Direct calls to these functions cannot be redirected at their entries (a branch aims
+    // into their first five bytes); their callers are relinked to the cached translation.
+    let relink_targets: Vec<usize> = CALLER_RELINK_RVAS.iter()
+        .map(|&rva| normalize_guest_addr(main.base + rva as usize))
+        .filter(|&target| caller_relink_allowed(target)).collect();
+    let mut relink_candidates: Vec<(usize, usize)> = Vec::new();
     unsafe {
         let base = main.base;
         let pe = base + *((base + 0x3c) as *const u32) as usize;
@@ -3378,6 +3500,21 @@ pub fn preload() {
             if flags & 0x2000_0000 != 0 && va + size <= main.size {
                 let code = guest_source(base + va, base + va + size);
                 aimed.extend(entries_aimed_into_with_anchors(&code, base + va, &patchable, &listed_anchors, &rows));
+                if !relink_targets.is_empty() {
+                    let mut at = 0usize;
+                    while at + 5 <= code.len() {
+                        if code[at] == 0xe8 {
+                            let site = base + va + at;
+                            let bytes: [u8; 5] = code[at..at + 5].try_into().unwrap();
+                            if let Some(target) = near_branch_target(site, &bytes) {
+                                if relink_targets.contains(&target) {
+                                    relink_candidates.push((site, target));
+                                }
+                            }
+                        }
+                        at += 1;
+                    }
+                }
             }
         }
     }
@@ -3398,7 +3535,7 @@ pub fn preload() {
             crate::xlog_info!("WESTMERE_FUNCTIONS: entry {} not patched: {}", crate::modules::describe_address(*begin),
                 if aimed.contains(begin) { "a branch aims into its five bytes".to_string() } else { format!("live {live:02x?}, the guest's {source:02x?}") });
         }
-        if !aimed.contains(begin) && live == source.as_slice() {
+        if !aimed.contains(begin) && live == source.as_slice() && !entry_jump_forbidden(*begin) {
             let target = known.get(begin).copied().or_else(|| translated_at(*begin)).filter(|&native| translation_target_ok(native));
             if let Some(jump) = target.and_then(|native| encode_near_branch(*begin, 0xe9, native)) {
                 writes.push((*begin, jump));
@@ -3411,6 +3548,9 @@ pub fn preload() {
     let mut rerouted = 0usize;
     if let Ok(sites) = ROUTED_SITES.lock() {
         for &(site, target, entry) in sites.iter() {
+            if entry_jump_forbidden(site) || (entry_jump_forbidden(target) && !caller_relink_allowed(target)) {
+                continue;
+            }
             let Some(native) = known.get(&target).copied().or_else(|| translated_at(target)).filter(|&native| translation_target_ok(native)) else { continue };
             let live = unsafe { std::ptr::read_unaligned(site as *const [u8; 5]) };
             let Some(now) = frel32(site + 5, entry) else { continue };
@@ -3424,6 +3564,26 @@ pub fn preload() {
         }
     }
     crate::xlog_info!("WESTMERE_FUNCTIONS: {rerouted} routed direct calls go to their callee's translation");
+    // Direct calls to functions whose entries must not be patched: their callers go to the
+    // cached translation of the target (only where the live bytes still hold that call).
+    let mut relinked = 0usize;
+    for &(site, target) in relink_candidates.iter() {
+        if entry_jump_forbidden(site) || !caller_relink_allowed(target) {
+            continue;
+        }
+        let Some(native) = known.get(&target).copied().or_else(|| translated_at(target)).filter(|&native| translation_target_ok(native)) else { continue };
+        let live = unsafe { std::ptr::read_unaligned(site as *const [u8; 5]) };
+        let Some(orig) = frel32(site + 5, target) else { continue };
+        if live != [0xe8, orig[0], orig[1], orig[2], orig[3]]
+            || writes.iter().any(|(w, _)| w + 5 > site && site + 5 > *w) {
+            continue;
+        }
+        if let Some(call) = encode_near_branch(site, 0xe8, native) {
+            writes.push((site, call));
+            relinked += 1;
+        }
+    }
+    crate::xlog_info!("WESTMERE_FUNCTIONS: {relinked} direct calls relinked to cached translations");
     let skipped = unsafe { patch_entries_stopped(&writes, &aimed) };
     if skipped > 0 {
         crate::xlog_info!("WESTMERE_FUNCTIONS: {skipped} entries not patched: a thread was inside their first five bytes");
@@ -4835,7 +4995,7 @@ mod tests {
     fn bench_hot_fma_loop_from_the_title() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         if !ready() { return; }
-        let exe = std::fs::read(r"E:\Grand Theft Auto VI\Game\game_scarlett_master.exe").expect("the title's file");
+        let exe = std::fs::read(r"E:\Scarlett Title\Game\game_scarlett_master.exe").expect("the title's file");
         let u32_at = |o: usize| u32::from_le_bytes(exe[o..o + 4].try_into().unwrap()) as usize;
         let pe = u32_at(0x3c);
         let sections = u16::from_le_bytes(exe[pe + 6..pe + 8].try_into().unwrap()) as usize;
@@ -5759,7 +5919,7 @@ mod tests {
         use iced_x86::{Decoder, DecoderOptions};
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         if !ready() { return; }
-        let exe = std::fs::read(r"E:\Grand Theft Auto VI\Game\game_scarlett_master.exe").expect("the title's file");
+        let exe = std::fs::read(r"E:\Scarlett Title\Game\game_scarlett_master.exe").expect("the title's file");
         let u32_at = |o: usize| u32::from_le_bytes(exe[o..o + 4].try_into().unwrap()) as usize;
         let pe = u32_at(0x3c);
         let sections = u16::from_le_bytes(exe[pe + 6..pe + 8].try_into().unwrap()) as usize;
@@ -5827,7 +5987,7 @@ mod tests {
     #[test]
     #[ignore]
     fn plans_at_hot_emulated_sites() {
-        let exe = std::fs::read(r"E:\Grand Theft Auto VI\Game\game_scarlett_master.exe").expect("the title's file");
+        let exe = std::fs::read(r"E:\Scarlett Title\Game\game_scarlett_master.exe").expect("the title's file");
         let u32_at = |o: usize| u32::from_le_bytes(exe[o..o + 4].try_into().unwrap()) as usize;
         let pe = u32_at(0x3c);
         let sections = u16::from_le_bytes(exe[pe + 6..pe + 8].try_into().unwrap()) as usize;

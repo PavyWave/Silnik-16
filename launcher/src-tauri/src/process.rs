@@ -520,7 +520,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
-        (launch.vice_city_pack, "9PLVSSH8849X"),
+        (launch.scarlett_title_pack, "9PLVSSH8849X"),
     ]
     .into_iter()
     .filter_map(|(owned, id)| owned.then_some(id))

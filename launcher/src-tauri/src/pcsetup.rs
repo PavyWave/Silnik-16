@@ -944,7 +944,7 @@ pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
         candidates.push((local.join("larp").join("data"), "LarpCity (AppData)".into()));
         for entry in fs::read_dir(&local).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if !(name.contains("larp") || name.contains("americas") || name.contains("gta")) {
+            if !(name.contains("larp") || name.contains("americas") || name.contains("scarlett")) {
                 continue;
             }
             for sub in fs::read_dir(entry.path()).into_iter().flatten().flatten() {

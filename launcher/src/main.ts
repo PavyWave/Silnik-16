@@ -2256,7 +2256,7 @@ function renderKeybindsTab(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">${tx('Vehicle Camera Auto-Center')}</span></div>
-            <p class="setting-desc">${tx('Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.')}</p>
+            <p class="setting-desc">${tx('Auto holds the camera free for 1.5s after mouse motion (Scarlett Title PC feel). F8 cycles live in-game.')}</p>
           </div>
           <div class="setting-control-cell">
             ${renderChoices('kb-autocenter', 'vehicleAutoCenter', 'Vehicle Camera Auto-Center', b.vehicleAutoCenter, autoCenterOptions)}

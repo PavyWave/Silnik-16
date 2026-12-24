@@ -352,8 +352,8 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
-    key: 'viceCityPack',
-    label: 'Vice City Pack',
+    key: 'scarlettTitlePack',
+    label: 'Scarlett Title Pack',
     description: 'Enable if you own this pack.',
     control: 'toggle',
   },
@@ -547,7 +547,7 @@ export const advancedEngineFields: string[] = [
   'sync_interval',
 ]
 
-export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
+export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'scarlettTitlePack']
 
 /** AURA tab: the tuning AURA adds for GTX 16 cards. */
 export const auraTabFields: string[] = ['auraRayTracing', 'auraInteriorLight', 'auraAutoDetail', 'auraKeepSmall']

@@ -1,38 +1,109 @@
-/target/
+# ==============================================================================
+# Silnik-16 repository .gitignore
+# Keep sources, shaders, docs and project assets in Git.
+# Never commit build outputs, runtime data, game files or distribution images.
+# ==============================================================================
+
+# --- Rust / build outputs -----------------------------------------------------
+target/
 /dist/
-/Run-Bench.ps1
+/dist-*/
+/build/
+/out/
+/release/
+/releases/
 node_modules/
 /apps/launcher/src-tauri/target/
 /apps/launcher/dist/
 /launcher/src-tauri/target/
 /launcher/dist/
 
-*.log
-*.part
-*.zip
-*.dll
-*.exe
-*.pdb
-*.dmp
-*.mdmp
-*.rpf
-*.xvd
-*.xs
-
-# Local runtime downloads and game-derived data.
+# --- Runtime / distribution folders -------------------------------------------
+logs/
+cache-aura/
+cache/
+.cache/
+data/
+mods/
+game-dir/
+game/
+games/
+saves/
+storage/
+dumps/
+dump/
+iso/
+isos/
+roms/
+backups/
+backup/
 /D3D12/
 /dlss/
 /fsr/
 /streamline/
 /sdl3-license.txt
-/.cache/
-/cache/
-/data/
-/dumps/
-/game/
-/logs/
-/saves/
-/storage/
-launcher/node_modules/
-launcher/dist/
-launcher/src-tauri/target/
+
+# --- Local runtime state and configuration ------------------------------------
+game-dir.txt
+options.ini.bak*
+
+# --- Backups, crash dumps, logs and temp files --------------------------------
+*.bak*
+*.dmp
+*.mdmp
+*.log
+*.part
+*.tmp
+*.swp
+*~
+Thumbs.db
+.DS_Store
+
+# --- Binaries and libraries ---------------------------------------------------
+*.exe
+*.dll
+*.pdb
+*.lib
+*.obj
+*.o
+*.a
+*.so
+*.dylib
+*.bin
+*.xex
+*.xvd
+*.xs
+*.rpf
+
+# --- Distribution / disc / disk images and archives ---------------------------
+*.iso
+*.img
+*.ima
+*.cue
+*.mds
+*.mdf
+*.nrg
+*.ccd
+*.wbfs
+*.wud
+*.wux
+*.xci
+*.nsp
+*.pkg
+*.nca
+*.nro
+*.nso
+*.kip
+*.wad
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+
+# --- Editors / IDEs -----------------------------------------------------------
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
