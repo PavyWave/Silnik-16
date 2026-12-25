@@ -1,4 +1,4 @@
-<p align="center">
+﻿<p align="center">
   <img src="assets/Silnik-Logo.png" alt="Silnik-16 logo" width="220">
 </p>
 
@@ -22,6 +22,13 @@ Silnik-16 is a community runtime and launcher that brings three complementary co
 - **Portable layout** — the launcher and runtime work from sibling folders relative to the release root; no installer and no registry state are required.
 
 ---
+
+
+## Showcase
+
+![Silnik-16 Launcher UI & Hardware Auto-Detection](assets/showcase-launcher.jpg)
+
+*Silnik-16 v1.0.0 launcher interface running on Intel Xeon E5-2650 v2 (No AVX2) + NVIDIA GTX 1660 Super.*
 
 ## Repository layout
 
